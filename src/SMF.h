@@ -22,7 +22,9 @@
 
 #include <atomic>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace SMF
 {
@@ -90,12 +92,27 @@ namespace SMF
         using ImGuiColorEditFlags = int;
         using ImGuiInputTextFlags = int;
         enum : int {
+            ImGuiInputTextFlags_CallbackResize = 1 << 21,
             ImGuiSliderFlags_AlwaysClamp = 1 << 4,
             ImGuiSliderFlags_Logarithmic = 1 << 5,
             ImGuiTreeNodeFlags_DefaultOpen = 1 << 5,
             ImGuiColorEditFlags_NoInputs = 1 << 5,
             ImGuiColorEditFlags_Float = 1 << 24,
         };
+
+        // cimgui callback data, through the last member needed by the resize callback.
+        struct ImGuiInputTextCallbackData
+        {
+            void* Ctx;
+            ImGuiInputTextFlags EventFlag;
+            ImGuiInputTextFlags Flags;
+            void* UserData;
+            std::uint16_t EventChar;
+            int EventKey;
+            char* Buf;
+            int BufTextLen;
+        };
+        using ImGuiInputTextCallback = int (*)(ImGuiInputTextCallbackData*);
 
 #define SMF_IG(type, name) \
     static const auto f = ::SMF::Fn<type>(name)
@@ -214,6 +231,17 @@ namespace SMF
         {
             SMF_IG(bool (*)(const char*, float*, float, float, const char*, ImGuiInputTextFlags), "igInputFloat");
             return f && f(a_label, a_v, a_step, a_stepFast, a_fmt, a_flags);
+        }
+        inline bool InputText(const char* a_label, std::string& a_text)
+        {
+            SMF_IG(bool (*)(const char*, char*, std::size_t, ImGuiInputTextFlags, ImGuiInputTextCallback, void*), "igInputText");
+            const auto resize = [](ImGuiInputTextCallbackData* a_data) {
+                auto& text = *static_cast<std::string*>(a_data->UserData);
+                text.resize(static_cast<std::size_t>(a_data->BufTextLen));
+                a_data->Buf = text.data();
+                return 0;
+            };
+            return f && f(a_label, a_text.data(), a_text.capacity() + 1, ImGuiInputTextFlags_CallbackResize, resize, &a_text);
         }
         inline bool Combo(const char* a_label, int* a_current, const char* const a_items[], int a_count, int a_popupMaxItems = -1)
         {

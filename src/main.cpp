@@ -206,6 +206,13 @@ namespace BR
             return out;
         }
 
+        std::string ListText(const std::vector<std::string>& a_items)
+        {
+            std::string text;
+            for (const auto& item : a_items) text += (text.empty() ? "" : ", ") + item;
+            return text;
+        }
+
         enum class Result
         {
             kDone,
@@ -2796,14 +2803,21 @@ namespace BR
 
     // ------------------------------------------------------------------------------------------------ PPA impact sounds
     // PPA plays its impact sounds as loose .wav files through BSAudioManager::GetSoundHandleByFile. We hook that
-    // function's entry and remember every handle built from one of PPA's impact files, and count every play of one of
-    // those handles; Tick hands each to her ImpactTiming (ConsumeClaps): the sounds say that the two collide, and her
-    // ripple starts when his thrust lands.
-    std::mutex                                           clapLock;   // the sound hooks read clapIDs on other threads
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> clapIDs;    // (file hash, extension) of the impact wavs
-    std::size_t                                          clapFiles{ 0 };
-    bool                                                 soundHooks{ false };   // both sound hooks are in
-    std::atomic<int>                                     pendingClaps{ 0 };
+    // function's entry, remember the file behind each recent handle, and count plays of handles matching ClapSounds.
+    // Tick hands each to ImpactTiming (ConsumeClaps) to confirm contact.
+    using SoundFileKey = std::array<std::uint32_t, 3>;   // directory hash, file hash, extension
+    struct SoundHandle
+    {
+        std::uint32_t id;
+        SoundFileKey  file;
+    };
+    std::mutex               clapLock;   // protects the file IDs and both handle queues
+    std::vector<SoundFileKey> clapIDs;
+    std::deque<SoundHandle>   clapHandles, recentSoundHandles;
+    constexpr std::size_t     kMaxClapHandles = 256, kMaxRecentSoundHandles = 1024;
+    std::size_t              clapFiles{ 0 };
+    bool                     soundHooks{ false };   // both sound hooks are in
+    std::atomic<int>         pendingClaps{ 0 };
 
     // sound impacts work: Trigger asks for them, the hooks are in and PPA's impact files were found
     bool SoundActive() { return cfg.soundTrigger && soundHooks && clapFiles > 0; }
@@ -2819,17 +2833,37 @@ namespace BR
                a_name.compare(a_name.size() - post.size(), post.size(), post) == 0;
     }
 
-    std::uint32_t ExtKey(const RE::BSResource::FileID& a_id)
+    SoundFileKey SoundKey(const RE::BSResource::ID& a_id)
     {
-        std::uint32_t v;
-        std::memcpy(&v, a_id.ext, 4);
-        return v;
+        std::uint32_t extension;
+        std::memcpy(&extension, a_id.ext, sizeof(extension));
+        return { a_id.dir, a_id.file, extension };
+    }
+
+    // The caller holds clapLock. Keep known impact handles separately so unrelated sounds cannot evict them.
+    void RememberClapHandle(const SoundHandle& a_handle)
+    {
+        clapHandles.push_back(a_handle);
+        if (clapHandles.size() > kMaxClapHandles) clapHandles.pop_front();
+    }
+
+    void ReplaceClapIDs(std::vector<SoundFileKey> a_ids)
+    {
+        std::scoped_lock l(clapLock);
+        clapIDs = std::move(a_ids);
+        // PPA can reuse a handle loaded before its file matched the list.
+        std::erase_if(recentSoundHandles, [](const SoundHandle& a_handle) {
+            if (!std::binary_search(clapIDs.begin(), clapIDs.end(), a_handle.file)) return false;
+            RememberClapHandle(a_handle);
+            return true;
+        });
+        pendingClaps = 0;
     }
 
     void BuildClapIDs()
     {
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> ids;
-        std::size_t                                          files = 0;
+        std::vector<SoundFileKey> ids;
+        std::size_t              files = 0;
         for (auto& g : cfg.soundTrigger ? cfg.clapGlobs : std::vector<std::string>{}) {   // Trigger = motion: no sound is looked for
             try {
                 std::filesystem::path rel(g);
@@ -2844,7 +2878,7 @@ namespace BR
                              (std::filesystem::path("Data") / rel.parent_path() / e.path().filename()).string() }) {
                         RE::BSResource::ID id;
                         id.GenerateFromPath(variant.c_str());
-                        ids.emplace_back(id.file, ExtKey(id));
+                        ids.push_back(SoundKey(id));
                     }
                     ++files;
                 }
@@ -2854,21 +2888,12 @@ namespace BR
         }
         std::sort(ids.begin(), ids.end());
         ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-        {
-            std::scoped_lock l(clapLock);
-            clapIDs = std::move(ids);
-        }
+        ReplaceClapIDs(std::move(ids));
         clapFiles = files;
         if (!cfg.soundTrigger) return;
         SKSE::log::info("impact sounds: {} PPA sound file(s) recognised", files);
         if (files == 0)
             SKSE::log::warn("impact sounds: no PPA impact sound file found (ClapSounds) - motion detection is used instead");
-    }
-
-    bool IsClapFile(const RE::BSResource::ID& a_id)
-    {
-        std::scoped_lock l(clapLock);
-        return std::binary_search(clapIDs.begin(), clapIDs.end(), std::make_pair(a_id.file, ExtKey(a_id)));
     }
 
     // length of the simple prologue instructions we are willing to relocate (no branches, no RIP-relative)
@@ -2952,18 +2977,30 @@ namespace BR
         return true;
     }
 
-    // PPA loads each impact sound once and replays the handle, so: remember the handles built from PPA's impact
-    // files (load hook) and count every Play of one of them (play hook).
-    std::mutex                handleLock;
-    std::deque<std::uint32_t> clapHandles;
-    // PPA keeps a few dozen impact sounds loaded at a time: the handles of this many are remembered, the oldest drop out.
-    constexpr std::size_t kMaxClapHandles = 256;
-    std::atomic<int>          statLoads{ 0 }, statClapLoads{ 0 }, statClapPlays{ 0 }, statSoundSkipped{ 0 };
+    std::atomic<int> statLoads{ 0 }, statClapLoads{ 0 }, statClapPlays{ 0 }, statSoundSkipped{ 0 };
 
-    bool IsClapHandle(std::uint32_t a_id)
+    bool RememberSoundHandle(const SoundHandle& a_handle)
     {
-        std::scoped_lock l(handleLock);
-        return std::find(clapHandles.begin(), clapHandles.end(), a_id) != clapHandles.end();
+        std::scoped_lock l(clapLock);
+        const auto sameID = [&](const SoundHandle& a_entry) { return a_entry.id == a_handle.id; };
+        std::erase_if(clapHandles, sameID);
+        std::erase_if(recentSoundHandles, sameID);
+        if (std::binary_search(clapIDs.begin(), clapIDs.end(), a_handle.file)) {
+            RememberClapHandle(a_handle);
+            return true;
+        }
+        recentSoundHandles.push_back(a_handle);
+        if (recentSoundHandles.size() > kMaxRecentSoundHandles) recentSoundHandles.pop_front();
+        return false;
+    }
+
+    bool QueueClap(std::uint32_t a_id)
+    {
+        std::scoped_lock l(clapLock);
+        const auto handle = std::find_if(clapHandles.begin(), clapHandles.end(), [a_id](const SoundHandle& a_entry) { return a_entry.id == a_id; });
+        if (handle == clapHandles.end() || !std::binary_search(clapIDs.begin(), clapIDs.end(), handle->file)) return false;
+        ++pendingClaps;
+        return true;
     }
 
     struct SoundLoadHook
@@ -2975,12 +3012,8 @@ namespace BR
         {
             original(a_mgr, a_handle, a_id, a_flags, a_priority);
             ++statLoads;
-            if (a_handle.soundID != RE::BSSoundHandle::kInvalidID && IsClapFile(a_id)) {
+            if (a_handle.soundID != RE::BSSoundHandle::kInvalidID && RememberSoundHandle({ a_handle.soundID, SoundKey(a_id) }))
                 ++statClapLoads;
-                std::scoped_lock l(handleLock);
-                clapHandles.push_back(a_handle.soundID);
-                while (clapHandles.size() > kMaxClapHandles) clapHandles.pop_front();
-            }
         }
     };
 
@@ -2991,10 +3024,8 @@ namespace BR
         static bool      thunk(RE::BSSoundHandle* a_handle)
         {
             bool r = original(a_handle);
-            if (a_handle && a_handle->soundID != RE::BSSoundHandle::kInvalidID && IsClapHandle(a_handle->soundID)) {
+            if (r && a_handle && a_handle->soundID != RE::BSSoundHandle::kInvalidID && QueueClap(a_handle->soundID))
                 ++statClapPlays;
-                ++pendingClaps;
-            }
             return r;
         }
     };
@@ -3318,19 +3349,27 @@ namespace BR
         FlushGraveyard(true);
     }
 
-    void ApplyConfig(Config a_c)
+    void UpdateConfig(Config a_c)
     {
         const bool globs = a_c.clapGlobs != cfg.clapGlobs;
         const bool trigger = a_c.soundTrigger != cfg.soundTrigger || a_c.motionTrigger != cfg.motionTrigger;
+        const bool soundEnabled = a_c.soundTrigger && !cfg.soundTrigger;
         cfg = std::move(a_c);
-        ++g_cfgGen;
         g_testKey = cfg.testKey;
         g_logSteps = cfg.debug;
         g_slFollow = cfg.sexLab;
-        LogConfig(cfg);
-        if (globs && g_dataLoaded.load()) BuildClapIDs();
+        if ((globs || soundEnabled) && cfg.soundTrigger && g_dataLoaded.load()) BuildClapIDs();
+        if (globs || trigger)
+            for (auto& t : tracked) t->timing = {};
         if ((globs || trigger) && cfg.soundTrigger && !soundHooks)
             SKSE::log::warn("impact sounds: the sound hooks are installed only at game start (Trigger = sound / both then) - motion detection until a restart");
+    }
+
+    void ApplyConfig(Config a_c)
+    {
+        UpdateConfig(std::move(a_c));
+        ++g_cfgGen;
+        LogConfig(cfg);
         if (sceneTable) LogSceneCounts(*sceneTable, cfg.rules);
         for (auto& t : tracked) {
             t->rescan = true;   // the meshes are set up again with the new settings
@@ -3338,10 +3377,10 @@ namespace BR
         }
     }
 
-    void CheckIni(Clock::time_point a_now)
+    void CheckIni(Clock::time_point a_now, bool a_force = false)
     {
         static Clock::time_point last{};
-        if (a_now - last < std::chrono::seconds(1)) return;
+        if (!a_force && a_now - last < std::chrono::seconds(1)) return;
         last = a_now;
         std::error_code ec;
         const auto      t = std::filesystem::last_write_time(kIni, ec);
@@ -3353,9 +3392,8 @@ namespace BR
 
     // ------------------------------------------------------------------------------------------------ the F11 settings tab
     // SKSE Menu Framework's window (SMF.h), when that framework is installed: every setting live. The tab edits a copy of
-    // the settings; the frame (Tick) takes it over - values read every frame at once, those that shape her meshes (a
-    // region on/off or its size, the shading switches) with her meshes set up again once the sliders rest. "Save"
-    // writes them into the ini (its comments kept, missing keys added), "Reload" reads the ini again.
+    // the settings; the frame (Tick) takes it over and saves to the ini once the controls rest. Mesh settings also
+    // schedule a rescan. Changes made directly in the ini are picked up by CheckIni.
 
     // the settings that are fixed when her meshes are set up: a change needs them set up anew
     bool NeedsRescan(const Config& a_old, const Config& a_new)
@@ -3375,11 +3413,6 @@ namespace BR
     std::vector<std::pair<std::vector<std::string>, std::string>> IniValues(const Config& a_c)
     {
         const auto b = [](bool a_v) { return std::string(a_v ? "1" : "0"); };
-        const auto list = [](const std::vector<std::string>& a_l) {
-            std::string s;
-            for (const auto& e : a_l) s += (s.empty() ? "" : ", ") + e;
-            return s;
-        };
         const auto& w = a_c.wave;
         std::vector<std::pair<std::vector<std::string>, std::string>> v{
             { { "Enabled" }, b(a_c.enabled) },
@@ -3388,8 +3421,8 @@ namespace BR
             { { "Rules" }, b(a_c.rules.enabled) },
             { { "OutsideScenes", "OutsideOStim" }, b(a_c.rules.outsideOStim) },
             { { "SexLab" }, b(a_c.sexLab) },
-            { { "ExcludeModpacks" }, list(a_c.rules.excludeModpacks) },
-            { { "ExcludeScenePrefixes" }, list(a_c.rules.excludePrefixes) },
+            { { "ExcludeModpacks" }, ini::ListText(a_c.rules.excludeModpacks) },
+            { { "ExcludeScenePrefixes" }, ini::ListText(a_c.rules.excludePrefixes) },
             { { "MinSpeed" }, Num(a_c.rules.minSpeed) },
             { { "MaxSpeed" }, Num(a_c.rules.maxSpeed) },
             { { "MinStage" }, std::to_string(a_c.rules.minStage) },
@@ -3417,7 +3450,7 @@ namespace BR
             { { "AllAround" }, b(a_c.allAround) },
             { { "Trigger" }, a_c.soundTrigger && a_c.motionTrigger ? "both" : (a_c.soundTrigger ? "sound" : "motion") },
             { { "Strength", "SoundStrength" }, Num(a_c.soundStrength) },
-            { { "ClapSounds" }, list(a_c.clapGlobs) },
+            { { "ClapSounds" }, ini::ListText(a_c.clapGlobs) },
             { { "MinApproachSpeed" }, Num(a_c.minApproach) },
             { { "ContactDistance" }, Num(a_c.contactDistance) },
             { { "MinInterval" }, Num(a_c.minInterval) },
@@ -3445,12 +3478,29 @@ namespace BR
 
     // The ini with a_c's values: every "Key = value" line it has gets the value (its key's spelling and the comments around
     // it stay), a key it lacks is added at the end, under a note. Its new time is ours: CheckIni does not reload it.
-    bool WriteConfig(const Config& a_c)
+    enum class SaveResult { kSaved, kChanged, kFailed };
+
+    SaveResult WriteConfig(const Config& a_c)
     {
+        const std::filesystem::path iniPath(kIni);
+        std::error_code ec;
+        const auto diskTime = std::filesystem::last_write_time(iniPath, ec);
+        const bool existed = !ec;
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            SKSE::log::error("settings tab: could not check {}", kIni);
+            return SaveResult::kFailed;
+        }
+        if (existed && diskTime != g_iniTime) return SaveResult::kChanged;
         std::string text;
-        {
-            std::ifstream in(kIni, std::ios::binary);
-            if (in) text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (existed) {
+            std::ifstream in(iniPath, std::ios::binary);
+            std::array<char, 4096> block;
+            while (in.read(block.data(), block.size())) text.append(block.data(), block.size());
+            text.append(block.data(), static_cast<std::size_t>(in.gcount()));
+            if (in.bad() || !in.eof()) {
+                SKSE::log::error("settings tab: could not read {}", kIni);
+                return SaveResult::kFailed;
+            }
         }
         const std::string nl = text.find("\r\n") != std::string::npos || text.empty() ? "\r\n" : "\n";
         auto              values = IniValues(a_c);
@@ -3485,17 +3535,40 @@ namespace BR
         for (std::size_t i = 0; i < values.size(); ++i)
             if (!written[i]) added += std::format("{} = {}{}", values[i].first.front(), values[i].second, nl);
         if (!added.empty()) out += nl + "; Added by the settings tab (settings this file didn't have yet)" + nl + added;   // (sections don't matter)
-        std::ofstream o(kIni, std::ios::binary | std::ios::trunc);
-        if (!o || !o.write(out.data(), static_cast<std::streamsize>(out.size()))) {
-            SKSE::log::error("settings tab: could not write {}", kIni);
-            return false;
+        const std::filesystem::path temp = std::format("{}.{}.tmp", kIni, GetCurrentProcessId());
+        std::ofstream              o(temp, std::ios::binary | std::ios::trunc);
+        if (!o) {
+            SKSE::log::error("settings tab: could not open {} for writing", temp.string());
+            return SaveResult::kFailed;
         }
+        o.write(out.data(), static_cast<std::streamsize>(out.size()));
         o.close();
-        std::error_code ec;
-        g_iniTime = std::filesystem::last_write_time(kIni, ec);
+        std::error_code stampError;
+        const auto savedTime = std::filesystem::last_write_time(temp, stampError);
+        if (o) {
+            const auto currentTime = std::filesystem::last_write_time(iniPath, ec);
+            const bool changed = (!ec && (!existed || currentTime != diskTime)) ||
+                                 (existed && ec == std::errc::no_such_file_or_directory);
+            if (changed) {
+                std::filesystem::remove(temp, ec);
+                return SaveResult::kChanged;
+            }
+            if (!ec || ec == std::errc::no_such_file_or_directory) {
+                ec.clear();
+                // Require a same-volume replacement even if a mod manager redirects the paths.
+                if (!MoveFileExW(temp.c_str(), iniPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+                    ec.assign(static_cast<int>(GetLastError()), std::system_category());
+            }
+        }
+        if (!o || ec) {
+            SKSE::log::error("settings tab: could not write {}", kIni);
+            std::filesystem::remove(temp, ec);
+            return SaveResult::kFailed;
+        }
+        if (!stampError) g_iniTime = savedTime;   // an external edit after replacement must still be detected
         SKSE::log::info("settings tab: saved to {}", kIni);
         LogConfig(a_c);
-        return true;
+        return SaveResult::kSaved;
     }
 
     namespace Menu
@@ -3503,8 +3576,11 @@ namespace BR
         namespace IG = SMF::ImGui;
         std::mutex         lock;   // the tab's copy and requests (the tab and Tick are both on the main thread; kept safe anyway)
         Config             working;
+        std::string        excludePacksText, excludePrefixesText, clapSoundsText;
         std::uint32_t      workingGen = 0;   // the settings generation (g_cfgGen) working was copied from
+        std::uint32_t      saveGen = 0;
         bool               have = false, live = false, defaults = false;
+        bool               saveFailed = false;
         Clock::time_point  rescanAt{};   // her meshes are set up again then (the last change to a setting that shapes them + 0.4 s)
         Clock::time_point  saveAt{};     // the ini is written then (the last change + 0.8 s: no writing while a slider moves)
         Clock::time_point  armedUntil{}; // Defaults was clicked once: a second click before then resets
@@ -3563,6 +3639,20 @@ namespace BR
             return c;
         }
 
+        bool EditList(const char* a_label, std::string& a_text, std::vector<std::string>& a_values, bool a_lower, const char* a_tip)
+        {
+            // An INI reload replaces the draft; ImGui must drop the old active text buffer too.
+            IG::PushID(static_cast<int>(workingGen));
+            const bool edited = IG::InputText(a_label, a_text);
+            IG::SetItemTooltip("%s Comma-separated.", a_tip);
+            IG::PopID();
+            if (!edited) return false;
+            auto values = ini::List(std::string_view(a_text).substr(0, a_text.find(';')), a_lower);
+            if (values == a_values) return false;
+            a_values = std::move(values);
+            return true;
+        }
+
         void __stdcall Render()
         {
             if (GetCurrentThreadId() != g_mainThread) {   // (the framework draws on the main thread; nothing is shared otherwise)
@@ -3576,6 +3666,9 @@ namespace BR
             std::scoped_lock l(lock);
             if (!have || workingGen != g_cfgGen) {   // first open, or the ini was read again since
                 working = cfg;
+                excludePacksText = ini::ListText(working.rules.excludeModpacks);
+                excludePrefixesText = ini::ListText(working.rules.excludePrefixes);
+                clapSoundsText = ini::ListText(working.clapGlobs);
                 have = true;
                 workingGen = g_cfgGen;
             }
@@ -3585,6 +3678,8 @@ namespace BR
             if (IG::Button("Test ripple##br.test")) testRequested = true;
             IG::SameLine();
             ch |= Check("Enabled##br.enabled", &c.enabled);
+            if (saveFailed)
+                IG::TextWrapped("The last Recoiling Buns settings save failed. See RecoilingBuns.log.");
 
             IG::SeparatorText("Look");
             for (std::size_t i = 0; i < kLooks.size(); ++i) {
@@ -3596,8 +3691,8 @@ namespace BR
             }
             ch |= Slider("Strength##br.f.str", &c.soundStrength, 0.0f, 1.0f, "%.2f");
             ch |= Slider("Size##br.f.sz", &c.regionScale, 0.5f, 15.0f, "%.2f", "Area around her butt");
-            ch |= Slider("Wobble##br.f.wb", &c.wave.decay, 0.1f, 1.5f, "%.2f s", "How long each wave lasts");
-            ch |= Slider("Shading##br.f.sh", &c.shade.gain, 0.0f, 10.0f, "%.2f", "How dark the bands get");
+            ch |= Slider("Wobble##br.f.wb", &c.wave.decay, 0.01f, 10.0f, "%.2f s", "How long each wave lasts");
+            ch |= Slider("Shading##br.f.sh", &c.shade.gain, 0.0f, 20.0f, "%.2f", "How dark the bands get");
 
             IG::SeparatorText("Also ripple");
             ch |= Check("Thighs##br.f.th", &c.regions[kThighs].enabled);
@@ -3616,34 +3711,34 @@ namespace BR
                         IG::SeparatorText(std::string(kRegionNames[r]).c_str());
                         if (r != kButt) ch |= Check("On##en", &rc.enabled);
                         IG::BeginDisabled(r != kButt && !rc.enabled);
-                        ch |= Slider("Strength##st", &rc.strength, 0.0f, 3.0f, "%.2f");
+                        ch |= Slider("Strength##st", &rc.strength, 0.0f, 5.0f, "%.2f");
                         if (r == kButt)
                             ch |= Slider("Size##sz", &c.regionScale, 0.5f, 15.0f, "%.2f");
                         else
                             ch |= Slider("Size##sz", &rc.size, 0.2f, 15.0f, "%.2f");
-                        ch |= Slider("Delay##dl", &rc.delay, 0.0f, 0.5f, "%.3f s");
-                        ch |= Slider("Speed x##sp", &rc.speed, 0.1f, 4.0f, "%.2f");
-                        ch |= Slider("Wavelength x##wl", &rc.wavelength, 0.2f, 4.0f, "%.2f");
-                        ch |= Slider("Decay x##dc", &rc.decay, 0.2f, 4.0f, "%.2f");
-                        ch |= Slider("Dent x##dn", &rc.dent, 0.0f, 4.0f, "%.2f");
+                        ch |= Slider("Delay##dl", &rc.delay, 0.0f, 1.0f, "%.3f s");
+                        ch |= Slider("Speed x##sp", &rc.speed, 0.05f, 10.0f, "%.2f");
+                        ch |= Slider("Wavelength x##wl", &rc.wavelength, 0.1f, 10.0f, "%.2f");
+                        ch |= Slider("Decay x##dc", &rc.decay, 0.05f, 10.0f, "%.2f");
+                        ch |= Slider("Dent x##dn", &rc.dent, 0.0f, 10.0f, "%.2f");
                         IG::EndDisabled();
                         IG::PopID();
                     }
                     IG::TreePop();
                 }
                 if (IG::TreeNode("Wave##br.a.wave")) {
-                    ch |= Slider("Amplitude##br.amp", &c.wave.amplitude, 0.0f, 3.0f, "%.2f");
+                    ch |= Slider("Amplitude##br.amp", &c.wave.amplitude, 0.0f, 5.0f, "%.2f");
                     ch |= Slider("Motion scale##br.ms", &c.motionScale, 0.0f, 5.0f, "%.2f");
-                    ch |= Slider("Wave speed##br.ws", &c.wave.waveSpeed, 5.0f, 200.0f, "%.1f");
-                    ch |= Slider("Wavelength##br.wl", &c.wave.wavelength, 0.5f, 20.0f, "%.2f");
-                    ch |= Slider("Packet width##br.pw", &c.wave.packetWidth, 0.3f, 15.0f, "%.2f", "More rings per wave");
-                    ch |= Slider("Decay##br.dc", &c.wave.decay, 0.02f, 3.0f, "%.2f s");
-                    ch |= Slider("Spread##br.sp", &c.wave.spread, 0.5f, 50.0f, "%.1f");
-                    ch |= Slider("Dent depth##br.dd", &c.wave.dentDepth, 0.0f, 3.0f, "%.2f");
-                    ch |= Slider("Dent radius##br.dr", &c.wave.dentRadius, 0.2f, 10.0f, "%.2f");
-                    ch |= Slider("Dent time##br.dt", &c.wave.dentTime, 0.005f, 0.5f, "%.3f s");
-                    ch |= Slider("Max age##br.ma", &c.maxAge, 0.1f, 5.0f, "%.2f s");
-                    ch |= SliderI("Waves at once##br.me", &c.maxEvents, 1, 16);
+                    ch |= Slider("Wave speed##br.ws", &c.wave.waveSpeed, 1.0f, 1000.0f, "%.1f");
+                    ch |= Slider("Wavelength##br.wl", &c.wave.wavelength, 0.5f, 100.0f, "%.2f");
+                    ch |= Slider("Packet width##br.pw", &c.wave.packetWidth, 0.3f, 100.0f, "%.2f", "More rings per wave");
+                    ch |= Slider("Decay##br.dc", &c.wave.decay, 0.01f, 10.0f, "%.2f s");
+                    ch |= Slider("Spread##br.sp", &c.wave.spread, 0.1f, 1000.0f, "%.1f");
+                    ch |= Slider("Dent depth##br.dd", &c.wave.dentDepth, 0.0f, 5.0f, "%.2f");
+                    ch |= Slider("Dent radius##br.dr", &c.wave.dentRadius, 0.1f, 50.0f, "%.2f");
+                    ch |= Slider("Dent time##br.dt", &c.wave.dentTime, 0.005f, 5.0f, "%.3f s");
+                    ch |= Slider("Max age##br.ma", &c.maxAge, 0.05f, 10.0f, "%.2f s");
+                    ch |= SliderI("Waves at once##br.me", &c.maxEvents, 1, 32);
                     IG::TreePop();
                 }
                 if (IG::TreeNode("Shading##br.a.shade")) {
@@ -3655,7 +3750,7 @@ namespace BR
                     if (IG::RadioButton("Fixed##br.bl0", c.bandLight == 0)) c.bandLight = 0, ch = true;
                     IG::SameLine();
                     if (IG::RadioButton("Camera##br.bl1", c.bandLight == 1)) c.bandLight = 1, ch = true;
-                    ch |= Slider("Band gain##br.sg", &c.shade.gain, 0.0f, 10.0f, "%.2f");
+                    ch |= Slider("Band gain##br.sg", &c.shade.gain, 0.0f, 20.0f, "%.2f");
                     ch |= Slider("Darkest##br.sd", &c.shade.darkest, 0.0f, 1.0f, "%.2f");
                     ch |= IG::ColorEdit3("Tint##br.st", c.shade.tint.data(), IG::ImGuiColorEditFlags_Float);
                     IG::TreePop();
@@ -3664,20 +3759,35 @@ namespace BR
                     ch |= Check("Rules##br.ru", &c.rules.enabled, "Off: every thrust ripples");
                     ch |= Check("Outside scenes##br.os", &c.rules.outsideOStim);
                     ch |= Check("SexLab scenes##br.slf", &c.sexLab);
-                    ch |= Slider("Min speed##br.mins", &c.rules.minSpeed, 0.0f, 10.0f, "%.1fx");
-                    ch |= Slider("Max speed##br.maxs", &c.rules.maxSpeed, 0.0f, 10.0f, "%.1fx", "Up to, not at");
-                    ch |= SliderI("Min stage##br.minst", &c.rules.minStage, 0, 20);
-                    ch |= SliderI("Max stage##br.maxst", &c.rules.maxStage, 0, 21, "Up to, not at");
+                    ch |= Slider("Min speed##br.mins", &c.rules.minSpeed, 0.0f, 100.0f, "%.2fx");
+                    ch |= Slider("Max speed##br.maxs", &c.rules.maxSpeed, 0.0f, 100.0f, "%.2fx", "Up to, not at");
+                    ch |= SliderI("Min stage##br.minst", &c.rules.minStage, 0, 1000);
+                    ch |= SliderI("Max stage##br.maxst", &c.rules.maxStage, 0, 1001, "Up to, not at");
+                    ch |= EditList("Excluded OStim modpacks##br.packs", excludePacksText, c.rules.excludeModpacks, true, "Match the scene's modpack name.");
+                    ch |= EditList("Excluded OStim scene prefixes##br.prefixes", excludePrefixesText, c.rules.excludePrefixes, true, "Match the start of the scene ID.");
                     IG::TreePop();
                 }
                 if (IG::TreeNode("Thrusts##br.a.thrusts")) {
+                    constexpr const char* modes[] = { "Motion", "PPA sound", "Motion and PPA sound" };
+                    int mode = c.soundTrigger ? (c.motionTrigger ? 2 : 1) : 0;
+                    if (IG::Combo("Trigger##br.trig", &mode, modes, 3)) {
+                        c.motionTrigger = mode != 1;
+                        c.soundTrigger = mode != 0;
+                        ch = true;
+                    }
+                    if (c.soundTrigger && !soundHooks)
+                        IG::TextWrapped("Restart Skyrim to enable PPA sound detection. Motion detection is active until then.");
+                    ch |= EditList("PPA impact sound files##br.claps", clapSoundsText, c.clapGlobs, false, "Paths relative to Data. * matches part of the file name.");
                     ch |= Check("Thrust force##br.tf", &c.thrustForce, "Harder thrusts, stronger ripples");
                     ch |= Check("Settle wobble##br.sj", &c.settle, "One soft wobble when he stops");
-                    ch |= Slider("Min approach speed##br.map", &c.minApproach, 0.0f, 100.0f, "%.0f /s");
-                    ch |= Slider("Contact distance##br.cd", &c.contactDistance, 0.0f, 100.0f, "%.0f");
-                    ch |= Slider("Min interval##br.mi", &c.minInterval, 0.0f, 2.0f, "%.2f s");
+                    ch |= Slider("Min approach speed##br.map", &c.minApproach, 0.0f, 1000.0f, "%.0f /s");
+                    ch |= Slider("Contact distance##br.cd", &c.contactDistance, 0.0f, 200.0f, "%.0f");
+                    ch |= Slider("Min interval##br.mi", &c.minInterval, 0.0f, 5.0f, "%.2f s");
+                    ch |= Slider("Scan distance##br.scan", &c.scanDistance, 100.0f, 20000.0f, "%.0f", "Search radius around the player.");
+                    ch |= Slider("Partner distance##br.partner", &c.partnerDistance, 10.0f, 1000.0f, "%.0f", "Search radius around each tracked actor.");
                     IG::TreePop();
                 }
+                ch |= SliderI("Test key scan code##br.key", &c.testKey, 0, 255, "DirectInput scan code. 197 = Pause, 0 = off.");
                 ch |= Check("Debug log##br.debug", &c.debug);
             }
 
@@ -3705,6 +3815,7 @@ namespace BR
                 ApplyConfig(d);
                 have = false;
                 saveAt = a_now;   // (written right away)
+                saveGen = g_cfgGen;
             }
             if (live && workingGen != g_cfgGen) {   // the ini was read again since the tab copied the settings: the ini wins
                 live = false;
@@ -3713,13 +3824,14 @@ namespace BR
             if (live) {
                 live = false;
                 const bool rescan = NeedsRescan(cfg, working);
-                cfg = working;
-                g_testKey = cfg.testKey;
-                g_logSteps = cfg.debug;
-                g_slFollow = cfg.sexLab;
+                Config next = working;
+                // A sound mode change applies now. Directory scans from typing in ClapSounds wait for autosave.
+                if (next.soundTrigger == cfg.soundTrigger) next.clapGlobs = cfg.clapGlobs;
+                UpdateConfig(std::move(next));
                 for (auto& t : tracked) t->ruleLine.clear();
                 if (rescan) rescanAt = a_now + std::chrono::milliseconds(400);
                 saveAt = a_now + std::chrono::milliseconds(800);   // (each change moves it on: written once the sliders rest)
+                saveGen = g_cfgGen;
             }
             if (rescanAt != Clock::time_point{} && a_now >= rescanAt) {
                 rescanAt = {};
@@ -3728,7 +3840,19 @@ namespace BR
             }
             if (saveAt != Clock::time_point{} && a_now >= saveAt) {
                 saveAt = {};
-                WriteConfig(cfg);
+                CheckIni(a_now, true);
+                if (saveGen != g_cfgGen) {
+                    saveFailed = false;
+                    return;
+                }
+                if (have && workingGen == g_cfgGen && working.clapGlobs != cfg.clapGlobs) {
+                    Config next = cfg;
+                    next.clapGlobs = working.clapGlobs;
+                    UpdateConfig(std::move(next));
+                }
+                const auto result = WriteConfig(cfg);
+                saveFailed = result == SaveResult::kFailed;
+                if (result == SaveResult::kChanged) CheckIni(a_now, true);
             }
         }
 
