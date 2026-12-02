@@ -1,0 +1,28 @@
+CommonLibSSE-NG - the changes this release is built with
+========================================================
+
+RecoilingBuns.dll links CommonLibSSE-NG (https://github.com/CharmedBaryon/CommonLibSSE-NG, branch "main", commit
+b93280e832f263dbef44e44cbe2936622a02f91a, MIT License - its notice is in THIRD-PARTY-NOTICES.txt) as a static library
+built from that tree with the six files in include\ and src\ here changed. To build it: copy include\ and src\ over
+the tree (same paths), then build it with CMakeLists.txt here (see its top). Every changed spot is marked "CHANGE";
+the rest of the tree is the download, unchanged.
+
+The stock library runs SE 1.5.97 and AE 1.6.x. The changes make it run on Skyrim 1.7.x too:
+
+1. include\REL\Module.h - every runtime from 1.6 on counts as AE (stock: only 1.6). 1.7.x keeps the AE layouts and
+   the AE Address Library ids; the stock rule made it SE, so it opened the SE file name (version-1-7-104-0.bin) and
+   failed.
+
+2. include\REL\ID.h, src\REL\ID.cpp - Address Library format 5, the format of Address Library All in One's
+   versionlib-1-7-*.bin: a 96-byte header (int32 format 5, int32 version[4], char name[64], uint32 pointer size 8,
+   uint32 reserved 0, int32 id count), then one uint32 offset per id, 0 = no such id. The AE loader accepts format 2
+   or 5; format 5 is read into the plugin's own table, never the shared mapping other plugins use.
+
+3. include\RE\V\VirtualMachine.h, src\RE\V\VirtualMachine.cpp - VirtualMachine::SetSingletonFromSKSE(vm), which the
+   plugin calls from its Papyrus registration callback; GetSingleton then returns that VM. 1.7.x moved
+   SkyrimVM::impl from 0x200 to 0x210: before the VM is set, 1.7.x and later get nullptr, older builds keep the stock
+   read.
+
+4. include\RE\P\PlayerCharacter.h - the player data accessors (GetPlayerRuntimeData, GetCrimeValue, GetRaceData,
+   GetGameStatsData, GetInfoRuntimeData) add 8 bytes on 1.7.x, where the player's data from 0x2D8 on sits 8 bytes
+   later than on 1.6.x.
