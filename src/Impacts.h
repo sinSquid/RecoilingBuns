@@ -57,15 +57,17 @@ namespace BR
             const float v = (a_d - m_d) / a_dt;
             m_vs += 0.5f * (v - m_vs);
             m_d = a_d;
-            if (m_vs < -kStart * a_minApproach) {
-                if (!m_closing) {
-                    m_closing = true;
-                    m_peak = 0.0f;
-                    m_dmin = a_d;
-                }
-                m_peak = (std::max)(m_peak, -m_vs);
-                m_dmin = (std::min)(m_dmin, a_d);
-            } else if (m_closing && m_vs > -kEnd * a_minApproach) {
+            // At a zero threshold, use the sign of the measured movement so that holding still ends the stroke.
+            const bool zero = a_minApproach == 0.0f;
+            if (!m_closing) {
+                if (!(zero ? v < 0.0f : m_vs < -kStart * a_minApproach)) return std::nullopt;
+                m_closing = true;
+                m_peak = 0.0f;
+                m_dmin = a_d;
+            }
+            m_peak = (std::max)(m_peak, -m_vs);
+            m_dmin = (std::min)(m_dmin, a_d);
+            if (zero ? v >= 0.0f : m_vs > -kEnd * a_minApproach) {
                 m_closing = false;
                 return Stroke{ m_peak, m_dmin };
             }
@@ -165,9 +167,11 @@ namespace BR
         {
             if (a_now - m_sound > kNoThrusts) m_since = a_now;   // the first sound after a quiet spell (a scene start)
             m_sound = a_now;
-            if (m_waiting && a_now - m_thrust <= kLateSound) {
+            const float fromThrust = a_now - m_thrust;
+            if (m_waiting && fromThrust >= -kSoundWindow && fromThrust <= kLateSound) {
                 m_waiting = false;
-                return Clear(a_now, a_lastRipple) ? Sound::kThrust : Sound::kNothing;
+                // A sound queued just before the thrust can be consumed just after detection in the same frame.
+                return Clear((std::max)(a_now, m_thrust), a_lastRipple) ? Sound::kThrust : Sound::kNothing;
             }
             m_waiting = false;
             // only after the sounds have gone on for kNoThrusts with no thrust: at a scene start his first thrust

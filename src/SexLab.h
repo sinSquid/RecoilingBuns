@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace BR
@@ -60,6 +61,21 @@ namespace BR
         }
         return v <= 255 ? v : -1;
     }
+
+    // A single poll's replies. The number, IDs and tags must belong to the same poll and stage.
+    struct PlusStageSample
+    {
+        std::uint32_t serial = 0;
+        int           stage = -1;
+        bool          needsTags = false;
+        bool          askedTags = false;
+        bool          changed = false;
+        std::string   sceneId, stageId;
+
+        bool Matches(std::uint32_t a_serial) const { return serial != 0 && serial == a_serial; }
+        bool Ready() const { return stage > 0 && (!needsTags || (!sceneId.empty() && !stageId.empty())); }
+        std::string Key() const { return sceneId + "|" + stageId; }
+    };
 
     // SexLab P+'s stage number is the length of its scene's stage history (its own Stage property, the stages played so
     // far). P+ adds a new stage to the history only after the stage's StageStart went out, so the stage is asked for

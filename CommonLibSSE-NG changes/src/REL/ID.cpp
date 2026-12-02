@@ -93,57 +93,54 @@ namespace REL
 
 	IDDatabase IDDatabase::_instance;
 
-	bool IDDatabase::load_file(stl::zwstring a_filename, Version a_version, std::uint8_t a_formatVersion, bool a_failOnError)
+	bool IDDatabase::try_load(stl::zwstring a_path, Version a_version, std::uint8_t a_format, std::string& a_error)
+	{
+		std::scoped_lock lock(_initLock);
+		a_error.clear();
+		if (_initialized.load(std::memory_order_relaxed)) return true;
+		if (!_instance.load_file(a_path, a_version, a_format, false, &a_error)) return false;
+		_initialized.store(true, std::memory_order_release);
+		return true;
+	}
+
+	bool IDDatabase::load_file(stl::zwstring a_filename, Version a_version, std::uint8_t a_formatVersion, bool a_failOnError, std::string* a_error)
 	{
 		try {
 			istream_t in(a_filename.data(), std::ios::in | std::ios::binary);
 			header_t header;
 			header.read(in, a_formatVersion);
-			if (header.version() != a_version) {
-				return stl::report_and_error("version mismatch"sv, a_failOnError);
+			if (header.version() != a_version) throw std::runtime_error("address library version mismatch");
+			const auto count = header.address_count();
+			if (header.pointer_size() != 8 || count == 0 || count > kMaxIds || header.reserved() != 0) {
+				throw std::runtime_error("invalid address library header");
 			}
-
-			// CHANGE (see CHANGES.txt): format 5 (the 1.7.x libraries) goes into this plugin's
-			// own table, never a shared mapping - other plugins' CommonLib builds name and lay out their shared copies
-			// their own way, and reusing one by name could hand us a table of another shape
+			const auto remaining = in.remaining();
+			std::vector<mapping_t> mappings;
 			if (header.format() == 5) {
-				if (header.pointer_size() != 8 || header.reserved() != 0 || header.address_count() == 0 ||
-					header.address_count() > kMaxFlatIds) {
-					return stl::report_and_error("unsupported address library (format 5 header)"sv, a_failOnError);
+				if (remaining != static_cast<std::streamoff>(count * sizeof(std::uint32_t))) {
+					throw std::runtime_error("address library size does not match its header");
 				}
-				if (!unpack_flat(in, header, a_failOnError)) {
-					return false;
-				}
-				_id2offset = { _own.data(), _own.size() };
-				return true;
-			}
-
-			auto mapname = L"CommonLibSSEOffsets-v2-"s;
-			mapname += a_version.wstring();
-			const auto byteSize = static_cast<std::size_t>(header.address_count()) * sizeof(mapping_t);
-			if (_mmap.open(mapname, byteSize)) {
-				_id2offset = { static_cast<mapping_t*>(_mmap.data()), header.address_count() };
-			} else if (_mmap.create(mapname, byteSize)) {
-				_id2offset = { static_cast<mapping_t*>(_mmap.data()), header.address_count() };
-				unpack_file(in, header, a_failOnError);
-				std::sort(_id2offset.begin(), _id2offset.end(), [](auto&& a_lhs, auto&& a_rhs) {
-					return a_lhs.id < a_rhs.id;
-				});
+				unpack_flat(in, count, mappings);
 			} else {
-				return stl::report_and_error("failed to create shared mapping"sv, a_failOnError);
+				if (remaining < static_cast<std::streamoff>(count)) {
+					throw std::runtime_error("address library records are truncated");
+				}
+				mappings.resize(count);
+				unpack_file(in, header, mappings);
+				if (in.remaining() != 0) throw std::runtime_error("unexpected bytes after address library records");
+				std::ranges::sort(mappings, {}, &mapping_t::id);
+				if (std::adjacent_find(mappings.begin(), mappings.end(), [](const mapping_t& a, const mapping_t& b) { return a.id == b.id; }) != mappings.end()) {
+					throw std::runtime_error("address library contains duplicate IDs");
+				}
 			}
-		} catch (const std::system_error &) {
-			return stl::report_and_error(
-					std::format(
-							"Failed to locate an appropriate address library with the path: {}\n"
-							"This means you are missing the address library for this specific version of "
-							"the game. Please continue to the mod page for address library to download "
-							"an appropriate version. If one is not available, then it is likely that "
-							"address library has not yet added support for this version of the game."sv,
-							stl::utf16_to_utf8(a_filename).value_or("<unknown filename>"s)), a_failOnError);
+			// Validate the actual file before publishing a table, regardless of other plugins' shared mappings.
+			_own = std::move(mappings);
+			_id2offset = _own;
+		} catch (const std::exception& e) {
+			if (a_failOnError) stl::report_and_fail(e.what());
+			if (a_error) *a_error = e.what();
 			return false;
 		}
-
 		return true;
 	}
 

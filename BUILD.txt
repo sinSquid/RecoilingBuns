@@ -6,8 +6,8 @@ of game types (they also run outside the game): Rules.h (the OStim scene file re
 Impacts.h (his thrusts, from the distance between his genital base and her buttocks, and which thrusts and impact
 sounds start a ripple), SexLab.h (which steps of a SexLab scene mean what, and when a SexLab P+ scene's stage is asked
 for), Ripple.h (the wave field and the shading colour), Layout.h (the vertex layout of the colour layer added while a
-ripple runs), Regions.h (which body parts can ripple), VersionGate.h (which game builds the plugin starts on, the
-Address Library check before CommonLibSSE-NG starts, and where its two hooks sit on each build), SafeRead.h (reading a
+ripple runs), Regions.h (which body parts can ripple), VersionGate.h (supported game builds, Address Library file
+names, and tested hook offsets), SafeRead.h (reading a
 bone's name from a node that may no longer exist, without ever faulting), DefaultIni.h (the
 settings file written on the first start), SMF.h (the settings tab's calls into SKSE Menu Framework), PCH.h (the
 precompiled header with the game's includes).
@@ -34,11 +34,13 @@ BUILD
   SexLab needs nothing at build time: its scene events and its scene threads' script variables and functions are read
   by name while the game runs.
   Optional names: -DBR_NAME (DLL / ini / log name, default RecoilingBuns), -DBR_TITLE, -DBR_AUTHOR.
-  The released DLL is this build with one change made after linking: the absolute source file paths the compiler
+  Rebuild CommonLibSSE-NG from the current overlay before building the plugin. The static library and its headers
+  must come from the same overlay.
+  The original 1.4.0 release also changed the DLL after linking: the absolute source file paths the compiler
   bakes into it (CommonLibSSE-NG's log calls and error reports record their source file) were overwritten in place
   by their project-relative tails - e.g. "src\main.cpp", "CommonLibSSE-NG\source\include\REL/Module.h" (the library
   folder's name cut back to "CommonLibSSE-NG") - and the rest of each string zeroed, so no address in the DLL moved.
-  Built in folders whose paths have the same lengths, a build of your own then differs from it only in those strings,
+  When rebuilding that original source in folders whose paths have the same lengths, it differs only in those strings,
   its time stamps and its debug-file id; with other paths the strings have other lengths, so the data after them, and
   the code that addresses it, moves too.
 

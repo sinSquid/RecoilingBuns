@@ -2,6 +2,8 @@
 
 #include "REL/Module.h"
 
+#include <optional>
+
 namespace REL
 {
     namespace detail
@@ -129,14 +131,19 @@ namespace REL
 
         [[nodiscard]] static IDDatabase& get()
         {
-            if (_initialized.load(std::memory_order_relaxed)) {
+            if (_initialized.load(std::memory_order_acquire)) {
                 return _instance;
             }
-            [[maybe_unused]] std::unique_lock lock(_initLock);
-            _instance.load();
-            _initialized.store(true, std::memory_order_relaxed);
+            std::scoped_lock lock(_initLock);
+            if (!_initialized.load(std::memory_order_relaxed)) {
+                _instance.load();
+                _initialized.store(true, std::memory_order_release);
+            }
             return _instance;
         }
+
+        // Recoiling Buns loads the complete binary table before SKSE::Init can take the fatal path.
+        [[nodiscard]] static bool try_load(stl::zwstring a_path, Version a_version, std::uint8_t a_format, std::string& a_error);
 
 #ifdef ENABLE_COMMONLIBSSE_TESTING
         [[nodiscard]] static bool inject(std::wstring_view a_filePath, Format a_format)
@@ -169,35 +176,35 @@ namespace REL
         }
 #endif
 
-        [[nodiscard]] inline std::size_t id2offset(std::uint64_t a_id) const
+        [[nodiscard]] std::optional<std::size_t> find_offset(std::uint64_t a_id) const noexcept
         {
-            mapping_t elem{a_id, 0};
             const auto it = std::lower_bound(
                     _id2offset.begin(),
                     _id2offset.end(),
-                    elem,
-                    [](auto &&a_lhs, auto &&a_rhs) {
-                        return a_lhs.id < a_rhs.id;
+                    a_id,
+                    [](const mapping_t& a_lhs, std::uint64_t a_rhs) {
+                        return a_lhs.id < a_rhs;
                     });
-
-            bool failed = false;
-            if (it == _id2offset.end()) {
-                failed = true;
-            } else if SKYRIM_REL_VR_CONSTEXPR (Module::IsVR()) {
-                if (it->id != a_id) {
-                    failed = true;
-                }
-            }
-            if (failed) {
-                stl::report_and_fail(
-                    std::format(
-                        "Failed to find the id within the address library: {}\n"
-                        "This means this script extender plugin is incompatible with the address "
-                        "library for this version of the game, and thus does not support it."sv,
-                        a_id));
-            }
-
+            if (it == _id2offset.end() || it->id != a_id) return std::nullopt;
             return static_cast<std::size_t>(it->offset);
+        }
+
+        [[nodiscard]] bool offsets_within(std::size_t a_imageSize) const noexcept
+        {
+            return !_id2offset.empty() && std::all_of(_id2offset.begin(), _id2offset.end(), [a_imageSize](const mapping_t& a_entry) {
+                return a_entry.offset > 0 && a_entry.offset < a_imageSize;
+            });
+        }
+
+        [[nodiscard]] inline std::size_t id2offset(std::uint64_t a_id) const
+        {
+            if (const auto offset = find_offset(a_id)) return *offset;
+            stl::report_and_fail(
+                std::format(
+                    "Failed to find the id within the address library: {}\n"
+                    "This means this script extender plugin is incompatible with the address "
+                    "library for this version of the game, and thus does not support it."sv,
+                    a_id));
         }
 
     private:
@@ -216,13 +223,22 @@ namespace REL
                 _stream(a_filename.data(), a_mode)
             {
                 if (!_stream.is_open()) {
-                    stl::report_and_fail("failed to open address library file");
+                    throw std::runtime_error("failed to open address library file");
                 }
 
                 _stream.exceptions(std::ios::badbit | std::ios::failbit | std::ios::eofbit);
             }
 
             inline void ignore(std::streamsize a_count) { _stream.ignore(a_count); }
+
+            [[nodiscard]] std::streamoff remaining()
+            {
+                const auto start = _stream.tellg();
+                _stream.seekg(0, std::ios::end);
+                const auto end = _stream.tellg();
+                _stream.seekg(start);
+                return end - start;
+            }
 
             // CHANGE: one block read (the format-5 table)
             inline void readbytes(void *a_dst, std::size_t a_count)
@@ -263,13 +279,7 @@ namespace REL
                 std::int32_t format{};
                 a_in.readin(format);
                 if (format != a_formatVersion && !(a_formatVersion == 2 && format == 5)) {
-                    stl::report_and_fail(
-                            std::format(
-                                    "Unsupported address library format: {}\n"
-                                    "This means this script extender plugin is incompatible with the address "
-                                    "library available for this version of the game, and thus does not "
-                                    "support it."sv,
-                                    format));
+                    throw std::runtime_error(std::format("unsupported address library format {}", format));
                 }
 
                 _format = format;
@@ -283,12 +293,14 @@ namespace REL
                 } else {
                     std::int32_t nameLen{};
                     a_in.readin(nameLen);
+                    if (nameLen < 0 || nameLen > 0x1000) throw std::runtime_error("invalid address library name length");
                     a_in.ignore(nameLen);
                     a_in.readin(_pointerSize);
                     a_in.readin(_addressCount);
                 }
 
                 for (std::size_t i = 0; i < std::extent_v<decltype(version)>; ++i) {
+                    if (version[i] < 0 || version[i] > UINT16_MAX) throw std::runtime_error("invalid address library version");
                     _version[i] = static_cast<std::uint16_t>(version[i]);
                 }
             }
@@ -344,20 +356,28 @@ namespace REL
 #endif
         }
 
-        bool load_file(stl::zwstring a_filename, Version a_version, std::uint8_t a_formatVersion, bool a_failOnError);
+        bool load_file(stl::zwstring a_filename, Version a_version, std::uint8_t a_formatVersion, bool a_failOnError, std::string* a_error = nullptr);
 
 #ifdef ENABLE_SKYRIM_VR
         bool load_csv(stl::zwstring a_filename, Version a_version, bool a_failOnError);
 #endif
 
-        bool unpack_file(istream_t &a_in, header_t a_header, bool a_failOnError)
+        static void unpack_file(istream_t &a_in, header_t a_header, std::span<mapping_t> a_mappings)
         {
+            const auto add = [](std::uint64_t a_base, std::uint64_t a_delta) {
+                if (a_delta > UINT64_MAX - a_base) throw std::runtime_error("address library delta overflows");
+                return a_base + a_delta;
+            };
+            const auto subtract = [](std::uint64_t a_base, std::uint64_t a_delta) {
+                if (a_delta > a_base) throw std::runtime_error("address library delta underflows");
+                return a_base - a_delta;
+            };
             std::uint8_t type = 0;
             std::uint64_t id = 0;
             std::uint64_t offset = 0;
             std::uint64_t prevID = 0;
             std::uint64_t prevOffset = 0;
-            for (auto& mapping: _id2offset) {
+            for (auto& mapping: a_mappings) {
                 a_in.readin(type);
                 const auto lo = static_cast<std::uint8_t>(type & 0xF);
                 const auto hi = static_cast<std::uint8_t>(type >> 4);
@@ -367,19 +387,19 @@ namespace REL
                         a_in.readin(id);
                         break;
                     case 1:
-                        id = prevID + 1;
+                        id = add(prevID, 1);
                         break;
                     case 2:
-                        id = prevID + a_in.readout<std::uint8_t>();
+                        id = add(prevID, a_in.readout<std::uint8_t>());
                         break;
                     case 3:
-                        id = prevID - a_in.readout<std::uint8_t>();
+                        id = subtract(prevID, a_in.readout<std::uint8_t>());
                         break;
                     case 4:
-                        id = prevID + a_in.readout<std::uint16_t>();
+                        id = add(prevID, a_in.readout<std::uint16_t>());
                         break;
                     case 5:
-                        id = prevID - a_in.readout<std::uint16_t>();
+                        id = subtract(prevID, a_in.readout<std::uint16_t>());
                         break;
                     case 6:
                         id = a_in.readout<std::uint16_t>();
@@ -388,7 +408,7 @@ namespace REL
                         id = a_in.readout<std::uint32_t>();
                         break;
                     default:
-                        return stl::report_and_error("unhandled type"sv, a_failOnError);
+                        throw std::runtime_error("invalid address library record");
                 }
 
                 const std::uint64_t tmp = (hi & 8) != 0 ? (prevOffset / a_header.pointer_size()) : prevOffset;
@@ -398,19 +418,19 @@ namespace REL
                         a_in.readin(offset);
                         break;
                     case 1:
-                        offset = tmp + 1;
+                        offset = add(tmp, 1);
                         break;
                     case 2:
-                        offset = tmp + a_in.readout<std::uint8_t>();
+                        offset = add(tmp, a_in.readout<std::uint8_t>());
                         break;
                     case 3:
-                        offset = tmp - a_in.readout<std::uint8_t>();
+                        offset = subtract(tmp, a_in.readout<std::uint8_t>());
                         break;
                     case 4:
-                        offset = tmp + a_in.readout<std::uint16_t>();
+                        offset = add(tmp, a_in.readout<std::uint16_t>());
                         break;
                     case 5:
-                        offset = tmp - a_in.readout<std::uint16_t>();
+                        offset = subtract(tmp, a_in.readout<std::uint16_t>());
                         break;
                     case 6:
                         offset = a_in.readout<std::uint16_t>();
@@ -419,10 +439,12 @@ namespace REL
                         offset = a_in.readout<std::uint32_t>();
                         break;
                     default:
-                        return stl::report_and_error("unhandled type"sv, a_failOnError);
+                        throw std::runtime_error("invalid address library record");
                 }
 
                 if ((hi & 8) != 0) {
+                    if (offset > UINT64_MAX / a_header.pointer_size())
+                        throw std::runtime_error("address library offset overflows");
                     offset *= a_header.pointer_size();
                 }
 
@@ -432,33 +454,29 @@ namespace REL
                 prevID = id;
             }
 
-            return true;
         }
 
         // CHANGE (see CHANGES.txt): format 5 = one uint32 offset per id, 0 = no such id. Read in
         // one block, then every present id becomes a mapping (already in id order: id2offset's binary search works).
-        static constexpr std::size_t kMaxFlatIds = 16u * 1024u * 1024u;   // a sane bound for a corrupt count
+        static constexpr std::size_t kMaxIds = 16u * 1024u * 1024u;   // a sane bound for a corrupt count
 
-        bool unpack_flat(istream_t &a_in, header_t a_header, bool a_failOnError)
+        static void unpack_flat(istream_t &a_in, std::size_t a_count, std::vector<mapping_t>& a_mappings)
         {
-            const std::size_t n = a_header.address_count();
-            std::vector<std::uint32_t> raw(n);
-            a_in.readbytes(raw.data(), n * sizeof(std::uint32_t));
+            std::vector<std::uint32_t> raw(a_count);
+            a_in.readbytes(raw.data(), a_count * sizeof(std::uint32_t));
             std::size_t present = 0;
             for (const auto off : raw) {
                 present += off != 0;
             }
             if (present == 0) {
-                return stl::report_and_error("the address library holds no ids"sv, a_failOnError);
+                throw std::runtime_error("the address library holds no IDs");
             }
-            _own.clear();
-            _own.reserve(present);
-            for (std::size_t i = 0; i < n; ++i) {
+            a_mappings.reserve(present);
+            for (std::size_t i = 0; i < a_count; ++i) {
                 if (raw[i] != 0) {
-                    _own.push_back({ static_cast<std::uint64_t>(i), static_cast<std::uint64_t>(raw[i]) });
+                    a_mappings.push_back({ static_cast<std::uint64_t>(i), static_cast<std::uint64_t>(raw[i]) });
                 }
             }
-            return true;
         }
 
         void clear()
@@ -474,7 +492,7 @@ namespace REL
         static inline std::mutex       _initLock;
         detail::memory_map             _mmap;
         std::span<mapping_t>           _id2offset;
-        std::vector<mapping_t>         _own;   // CHANGE: the format-5 table (not shared)
+        std::vector<mapping_t>         _own;   // publish binary tables only after validating the entire file
     };
 
     class ID
@@ -543,7 +561,7 @@ namespace REL
         [[nodiscard]] std::uintptr_t address() const
         {
             auto thisOffset = offset();
-            return thisOffset ? base() + offset() : 0;
+            return thisOffset ? base() + thisOffset : 0;
         }
 
         [[nodiscard]] std::size_t offset() const
@@ -614,23 +632,28 @@ namespace REL
         [[nodiscard]] std::uintptr_t address() const
         {
             auto thisOffset = offset();
-            return thisOffset ? base() + offset() : 0;
+            return thisOffset ? base() + thisOffset : 0;
         }
 
         [[nodiscard]] std::size_t offset() const
         {
+#ifdef ENABLE_SKYRIM_VR
+            if SKYRIM_REL_VR_CONSTEXPR (Module::IsVR()) return _vrOffset;
+#endif
+            const auto thisID = id();
+            return thisID ? IDDatabase::get().id2offset(thisID) : 0;
+        }
+
+        [[nodiscard]] SKYRIM_REL std::uint64_t id() const noexcept
+        {
             switch (Module::GetRuntime()) {
 #ifdef ENABLE_SKYRIM_AE
                 case Module::Runtime::AE:
-                    return _aeID ? IDDatabase::get().id2offset(_aeID) : 0;
+                    return _aeID;
 #endif
 #ifdef ENABLE_SKYRIM_SE
                 case Module::Runtime::SE:
-                    return _seID ? IDDatabase::get().id2offset(_seID) : 0;
-#endif
-#ifdef ENABLE_SKYRIM_VR
-                case Module::Runtime::VR:
-                    return _vrOffset;
+                    return _seID;
 #endif
                 default:
                     return 0;

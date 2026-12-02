@@ -45,6 +45,8 @@
 
 #include <DirectXPackedVector.h>
 #include <d3d11.h>
+#include <psapi.h>
+#include <wrl/client.h>
 #include <queue>
 
 // the plugin's name (its DLL, ini and log are named after it), its title in the log and its author - the build sets
@@ -359,14 +361,11 @@ namespace BR
         SKSE::log::info("{} written with the defaults (no settings file yet)", kIni);
     }
 
-    Config ReadConfig()
+    std::optional<Config> ReadConfig()
     {
         Config        c;
         std::ifstream in(kIni, std::ios::binary);
-        if (!in) {
-            SKSE::log::warn("{} not found - the defaults are used", kIni);
-            return c;
-        }
+        if (!in) return std::nullopt;
         std::string raw;
         int         lineNo = 0;
         while (std::getline(in, raw)) {
@@ -395,6 +394,7 @@ namespace BR
                 break;
             }
         }
+        if (in.bad() || !in.eof()) return std::nullopt;
         return c;
     }
 
@@ -748,6 +748,7 @@ namespace BR
         SexLabAsk                kind = SexLabAsk::kStage;
         std::string              text;   // kScene / kStageId: the id; kTags: the "<scene>|<stage>" key asked about
         std::vector<std::string> tags;
+        bool                     validTags = false;
     };
     std::mutex                g_slLock;
     std::vector<SexLabEvent>  g_slEvents;
@@ -761,19 +762,15 @@ namespace BR
         int                     stage = 0;   // 0 = not known yet
         std::vector<RE::FormID> actors;
         PlusStagePoll           poll;        // P+: when its stage is asked for
-        std::uint32_t           applied = 0; // P+: the serial of the answer in use
-        std::uint32_t           stepSerial = 0;   // P+: the last serial asked before its last step (older answers don't count)
         int                     stageBefore = 0;  // P+: the stage before its last StageStart
         bool                    checked = false, canAsk = false, canAskIds = false;
         Clock::time_point       lastStep{};
         std::string             away;             // its tags keep his hips away from hers: that tag (SexLabAwayTag), else ""
-        std::uint32_t           idSerial = 0;     // P+: the question its scene / stage ids below answer
-        std::string             sceneId, stageId; // P+: its active scene and stage, as last answered
-        std::string             tagKey;           // P+: "<scene>|<stage>" whose tags apply now
+        PlusStageSample         sample;
+        std::string             publishedKey;     // P+: the scene and stage whose tags accompany the published stage
     };
     std::unordered_map<std::string, std::string> plusAway;   // P+: "<scene>|<stage>" -> its SexLabAwayTag (tags asked once)
-    std::unordered_set<std::string>              plusAsked;  // P+: the stages whose tags were asked for
-    std::atomic<bool>                            g_plusTagsOff{ false };   // P+'s registry can't be asked for tags
+    std::optional<bool>                          plusTagsSupported;   // main thread: the registry exists with/without GetStageTags
     std::unordered_map<int, SexLabThread> slThreads;   // thread number -> its state
     std::unordered_map<RE::FormID, int>   inSexLab;    // actor -> the SexLab thread she is in
     std::uint32_t                         g_slSerial = 0;
@@ -979,7 +976,8 @@ namespace BR
             a.kind = _kind;
             if (_kind == SexLabAsk::kTags) {
                 a.text = _key;
-                a.tags = ScriptStrings(&a_result);
+                a.validTags = a_result.GetType().GetRawType() == RE::BSScript::TypeInfo::RawType::kStringArray;
+                if (a.validTags) a.tags = ScriptStrings(&a_result);
             } else if (a_result.IsString()) {
                 a.text = std::string(a_result.GetString());
             }
@@ -1005,7 +1003,7 @@ namespace BR
         slThreads.clear();
         inSexLab.clear();
         plusAway.clear();
-        plusAsked.clear();
+        plusTagsSupported.reset();
     }
 
     // ------------------------------------------------------------------------------------------------ device access
@@ -1103,6 +1101,21 @@ namespace BR
         kLayer    // no vertex colours: colours in the position's unused w, in the drawn copy only, while it ripples
     };
 
+    using VertexBufferRef = Microsoft::WRL::ComPtr<ID3D11Buffer>;
+
+    struct SwappedBlock
+    {
+        Tri*                tri;
+        const std::uint8_t* raw;
+        VertexBufferRef     original;
+    };
+
+    struct ObservedColour
+    {
+        RE::NiPointer<RE::BSGeometry>       geometry;
+        RE::NiPointer<RE::BSShaderProperty> shader;
+    };
+
     struct RShape
     {
         RE::NiPointer<RE::BSGeometry>      geom;
@@ -1124,13 +1137,13 @@ namespace BR
         bool                                swapped{ false };
         bool                                layered{ false };  // kLayer: the data blocks carry the colour layout now
         ID3D11Buffer*                       orig{ nullptr };   // the buffer the game drew from
-        ID3D11Buffer*                       mine{ nullptr };   // our copy, the one drawn (video memory)
-        ID3D11Buffer*                       upload{ nullptr }; // where each frame's data is written, copied into mine on the GPU
-        std::vector<Tri*>                   tris;              // the data blocks we pointed at our buffer
+        VertexBufferRef                     mine;             // our copy, the one drawn (video memory)
+        VertexBufferRef                     upload;           // where each frame's data is written, copied into mine on the GPU
+        std::vector<SwappedBlock>           blocks;
         RE::NiPointer<RE::NiAVObject>       top;               // her 3D's root (the scan's): copies of her meshes live under it
         // other geometries under her 3D that draw our blocks with a vertex colour flag on (a RaceMenu overlay built while
         // she rippled copies her shader's flags): BeforeRender takes their flag off should their blocks lose the colours
-        std::vector<RE::NiPointer<RE::BSGeometry>> flagged;
+        std::vector<ObservedColour>          flagged;
         RE::NiPointer<RE::BSShaderProperty> flagProp;          // the shader whose vertex colour flag we set
         RE::NiPointer<RE::BSShaderProperty> passProp;          // Debug: the shader whose rebuilt render passes are logged
         int                                 passLog{ 0 };      //   in this many frames
@@ -1180,6 +1193,7 @@ namespace BR
         // detection
         RE::FormID     partner{ 0 };
         std::string    partnerName;
+        float          partnerSince{ 0.0f };
         StrokeDetector strokes;       // the distance to that partner and his thrusts
         ContactGate    landings;      // motion detection: where his recent thrusts landed
         ImpactTiming   timing;        // which of his thrusts / impact sounds ripple
@@ -1201,7 +1215,7 @@ namespace BR
 
     std::vector<std::unique_ptr<Tracked>>                tracked;
     std::vector<Partner>                                 partners;
-    std::vector<std::pair<ID3D11Buffer*, std::uint64_t>> graveyard;   // released a few frames after use
+    std::vector<std::pair<VertexBufferRef, std::uint64_t>> graveyard;   // released a few frames after use
     std::unordered_set<std::string>                      layerLogged; // shapes whose colour layer was announced
     std::unordered_set<std::string>                      brokenLogged; // shapes whose broken vertex data was announced
     std::uint64_t                                        frameNo{ 0 };
@@ -1209,6 +1223,34 @@ namespace BR
     std::atomic<bool>                                    testRequested{ false };
 
     float Now() { return std::chrono::duration<float>(Clock::now() - startTime).count(); }
+
+    std::size_t ExecutableBytes(std::uintptr_t a_address, std::uintptr_t a_imageBase = 0)
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        constexpr DWORD execute = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (!a_address || !VirtualQuery(reinterpret_cast<const void*>(a_address), &info, sizeof(info)) || info.State != MEM_COMMIT ||
+            (info.Protect & PAGE_GUARD) || !(info.Protect & execute) ||
+            (a_imageBase && reinterpret_cast<std::uintptr_t>(info.AllocationBase) != a_imageBase)) return 0;
+        const auto end = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+        return end > a_address ? end - a_address : 0;
+    }
+
+    // Reject both an absent ID and an address outside the expected image region before a hook uses it.
+    std::uintptr_t GameAddress(std::uint64_t a_id, REL::Segment::Name a_section, std::size_t a_bytes)
+    {
+        const auto offset = REL::IDDatabase::get().find_offset(a_id);
+        if (!offset || !*offset) return 0;
+        const auto& module = REL::Module::get();
+        if (a_section == REL::Segment::textx) {
+            // Some executables have more than one section named .text. Check the mapped page instead of the name.
+            const auto address = module.base() + *offset;
+            return address >= module.base() && ExecutableBytes(address, module.base()) >= a_bytes ? address : 0;
+        }
+        const auto section = module.segment(a_section);
+        if (!section.address() || *offset < section.offset() || a_bytes > section.size() ||
+            *offset - section.offset() > section.size() - a_bytes) return 0;
+        return section.address() + (*offset - section.offset());
+    }
 
     const char* NameOf(RE::Actor* a_actor)
     {
@@ -1252,7 +1294,7 @@ namespace BR
     // NiOverride overlays share the body's blocks; effect shader membranes and refits copy the geometry):
     // a_fn(geometry, partition, blocks).
     template <class F>
-    void ForOtherDrawers(RE::NiAVObject* a_top, const RE::BSGeometry* a_skip, F&& a_fn)
+    void ForOtherDrawers(RE::NiAVObject* a_top, const RE::BSGeometry* a_skip, bool a_collectTris, F&& a_fn)
     {
         if (!a_top) return;
         RE::BSVisit::TraverseScenegraphGeometries(a_top, [&](RE::BSGeometry* g) {
@@ -1261,8 +1303,10 @@ namespace BR
             auto*             skin = grd.skinInstance.get();
             auto*             part = skin ? skin->skinPartition.get() : nullptr;
             std::vector<Tri*> ts;
-            AddTris(part, ts);
-            if (auto* rd = grd.rendererData; rd && !Holds(ts, rd)) ts.push_back(rd);
+            if (a_collectTris) {
+                AddTris(part, ts);
+                if (auto* rd = grd.rendererData; rd && !Holds(ts, rd)) ts.push_back(rd);
+            }
             a_fn(g, part, ts);
             return RE::BSVisit::BSVisitControl::kContinue;
         });
@@ -1360,11 +1404,11 @@ namespace BR
     // A copy of her body (a geometry under her 3D drawing her body's partition - ours, or the one her geometry draws
     // now): its vertex colour flag, if a copy of hers, goes off when the blocks it draws have no colours, and with
     // a_layerGoing also when it draws our partition (its colours go with the layer). Our own flag is flagProp's.
-    void DropCopiedFlag(RE::BSGeometry* a_g, const RE::NiSkinPartition* a_part, const RE::NiSkinPartition* a_ours, bool a_layerGoing)
+    void DropCopiedFlag(RE::BSGeometry* a_g, const RE::NiSkinPartition* a_part)
     {
         auto* sp = a_g ? ShaderProp(a_g) : nullptr;
         if (!sp || !sp->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors)) return;
-        if ((a_layerGoing && a_part == a_ours) || !HasColours(a_part)) SetVertexColours(sp, false);
+        if (!HasColours(a_part)) SetVertexColours(sp, false);
     }
 
     // Put the shape back the way the game set it up, in this order: the vertex colour flags first - ours, and any that
@@ -1379,87 +1423,82 @@ namespace BR
     {
         if (!a_s.swapped) return;
         const bool layer = a_s.layered;
-        const auto L = a_s.layout;
-        // 1. the flags, their render passes marked stale: ours, then every copy of her body under her 3D as it is NOW
-        // (a flag on blocks without colours, or on our blocks whose colours go now, can only be a copy of ours), and
-        // every geometry we saw drawing ours with a copied flag (one detached meanwhile too)
+        const auto layout = a_s.layout;
+        const auto current = CurrentTris(a_s);
+        const auto ours = [&](const SwappedBlock& a_b) {
+            return Holds(current, a_b.tri) && AsD3D(a_b.tri->vertexBuffer) == a_s.mine.Get() && a_b.tri->rawVertexData == a_b.raw;
+        };
+        const auto losingColour = [&](const SwappedBlock& a_b) {
+            return layer && ours(a_b) && DescBits(a_b.tri->vertexDesc) == layout.desc;
+        };
+        const bool layerGoing = std::any_of(a_s.blocks.begin(), a_s.blocks.end(), losingColour);
         if (a_s.flagProp) {
             SetVertexColours(a_s.flagProp.get(), false);
             WatchPasses(a_s, a_s.flagProp.get());
             a_s.flagProp.reset();
         }
-        const auto* herNow = PartitionOf(a_s.geom.get());
-        bool        heldMine = false;   // a block we did not give our buffer to draws from it (a copy of her mesh)
-        ForOtherDrawers(a_s.top.get(), nullptr, [&](RE::BSGeometry* g, auto* p, const auto& ts) {
-            for (const Tri* t : ts)
-                if (!Holds(a_s.tris, t) && AsD3D(t->vertexBuffer) == a_s.mine) heldMine = true;
-            if (p && (p == a_s.part.get() || p == herNow)) DropCopiedFlag(g, p, a_s.part.get(), layer);
-        });
-        for (auto& g : a_s.flagged)
-            if (g) {
-                if (auto* sp = ShaderProp(g.get()); layer && sp && sp->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors))
-                    SetVertexColours(sp, false);
-                DropCopiedFlag(g.get(), PartitionOf(g.get()), a_s.part.get(), layer);
+
+        bool heldMine = false;
+        ForOtherDrawers(a_s.top.get(), nullptr, true, [&](RE::BSGeometry* g, auto*, const auto& ts) {
+            bool losesLayer = false;
+            for (const Tri* t : ts) {
+                if (AsD3D(t->vertexBuffer) != a_s.mine.Get()) continue;
+                const auto block = std::find_if(a_s.blocks.begin(), a_s.blocks.end(), [t](const auto& a_b) { return a_b.tri == t; });
+                if (block == a_s.blocks.end()) {
+                    heldMine = true;
+                } else if (losingColour(*block)) {
+                    losesLayer = true;
+                }
             }
-        a_s.flagged.clear();
-        // every block we changed is still there and still ours: nobody else took over our buffer
-        const auto now = CurrentTris(a_s);
-        bool       intact = true;
-        for (auto* t : a_s.tris)
-            if (!Holds(now, t) || AsD3D(t->vertexBuffer) != a_s.mine || (layer && DescBits(t->vertexDesc) != L.desc)) intact = false;
-        // 2. block by block (no flag reads colours any more): our layout comes off every block that still has it, and a
-        // block that still draws from our buffer gets the original back, giving up the reference SwapIn gave it. A block
-        // that draws from another buffer now is someone else's. (Our partition is held: its blocks are alive even when
-        // her geometry draws a new one by now.)
-        for (auto* t : a_s.tris) {
-            if (!Holds(now, t)) continue;   // that block is gone: never touched again
-            if (layer && DescBits(t->vertexDesc) == L.desc) SetDescBits(t->vertexDesc, a_s.desc);
-            if (AsD3D(t->vertexBuffer) != a_s.mine) continue;   // someone else's now
-            t->vertexBuffer = AsRE(a_s.orig);
-            a_s.mine->Release();
+            if (losesLayer)
+                if (auto* sp = ShaderProp(g); sp && sp->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors))
+                    SetVertexColours(sp, false);
+        });
+        for (auto& observed : a_s.flagged) {
+            auto* g = observed.geometry.get();
+            auto* sp = g ? ShaderProp(g) : nullptr;
+            if (!sp || sp != observed.shader.get()) continue;
+            const auto* part = PartitionOf(g);
+            if (layerGoing && part == a_s.part.get()) {
+                if (sp->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors)) SetVertexColours(sp, false);
+            } else {
+                DropCopiedFlag(g, part);
+            }
         }
-        // a copy that keeps drawing from our buffer gets her rest shape in it (no frozen wave; white colours, in case it
-        // took over our layout) - only while the buffer and her data are certainly ours and alive
+        a_s.flagged.clear();
+
+        const bool intact = std::all_of(a_s.blocks.begin(), a_s.blocks.end(), [&](const auto& a_b) {
+            return ours(a_b) && (!layer || DescBits(a_b.tri->vertexDesc) == layout.desc);
+        });
+        for (auto& block : a_s.blocks) {
+            if (!ours(block)) continue;
+            if (losingColour(block)) SetDescBits(block.tri->vertexDesc, a_s.desc);
+            block.tri->vertexBuffer = AsRE(block.original.Detach());
+            a_s.mine->Release();   // this slot no longer owns a reference to the ripple buffer
+        }
+
+        // Copies that still own the ripple buffer should show the rest shape when its source is still valid.
         if (heldMine && intact && a_s.mine && a_s.upload && a_s.raw && FirstTri(a_s) && FirstTri(a_s)->rawVertexData == a_s.raw)
             if (auto* ctx = Context()) {
                 D3D11_MAPPED_SUBRESOURCE m{};
-                if (SUCCEEDED(ctx->Map(a_s.upload, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+                if (SUCCEEDED(ctx->Map(a_s.upload.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
                     std::memcpy(m.pData, a_s.raw, a_s.bytes);
-                    if (layer) PaintWhite(static_cast<std::uint8_t*>(m.pData), a_s.vcount, a_s.stride, L.colourOffset);
-                    ctx->Unmap(a_s.upload, 0);
-                    ctx->CopyResource(a_s.mine, a_s.upload);
+                    if (layer) PaintWhite(static_cast<std::uint8_t*>(m.pData), a_s.vcount, a_s.stride, layout.colourOffset);
+                    ctx->Unmap(a_s.upload.Get(), 0);
+                    ctx->CopyResource(a_s.mine.Get(), a_s.upload.Get());
                 }
             }
-        // the upload buffer is only ours (no block draws from it): released now (the runtime keeps it until the GPU's
-        // copy from it is done)
-        if (a_s.upload) a_s.upload->Release();
-        a_s.upload = nullptr;
-        // 3. our buffer: released a few frames later - unless a block we gave it to holds another one now (whoever
-        // replaced it may have released it), or a copy of her mesh still draws from it
-        if (intact && !heldMine) {
-            graveyard.emplace_back(a_s.mine, frameNo);
-        } else {
-            static bool once = false;
-            if (!once) {
-                once = true;
-                SKSE::log::warn("'{}' of {}: {} - left to them", a_s.name, a_s.who,
-                    heldMine ? "a copy of her mesh made while it rippled draws from its vertex buffer" : "its vertex buffer was replaced by someone else while it rippled");
-            }
-        }
-        a_s.mine = nullptr;
+        a_s.upload.Reset();
         a_s.orig = nullptr;
-        a_s.tris.clear();
+        a_s.blocks.clear();   // release the parked original references that could not go back to a slot
         a_s.curRaw = nullptr;
         a_s.swapped = false;
         a_s.layered = false;
+        // Only our CreateBuffer reference is retired. Each renderer block owns any reference it still uses.
+        graveyard.emplace_back(std::move(a_s.mine), frameNo);
     }
 
-    // Swap our dynamic copy in: a buffer of the same size made from her own vertex data (with the colour layer, every
-    // colour white in the position's w), our buffer on every data block that draws from the original - with the colour
-    // layer, the colour layout too, on all of those blocks or on none - and LAST the shader's vertex colour flag. Her
-    // vertex data, her partitions' layouts and her geometry's layout stay the game's: a copy of her mesh made at any
-    // moment, from any thread, is the game's own. The layer and the flag are used only when every partition draws that
-    // one mesh (OneDataBlock). A step that fails leaves everything as it was.
+    // Swap in the private drawing buffer without releasing the original references parked for restoration.
     bool SwapIn(RShape& a_s)
     {
         if (a_s.swapped) return true;
@@ -1510,17 +1549,16 @@ namespace BR
         bd.Usage = D3D11_USAGE_DEFAULT;
         bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         D3D11_SUBRESOURCE_DATA sd{ data, 0, 0 };
-        ID3D11Buffer*          mine = nullptr;
-        if (FAILED(dev->CreateBuffer(&bd, &sd, &mine)) || !mine) {
+        VertexBufferRef        mine;
+        if (FAILED(dev->CreateBuffer(&bd, &sd, mine.GetAddressOf())) || !mine) {
             SKSE::log::error("'{}' of {}: could not create a vertex buffer ({} bytes)", a_s.name, a_s.who, bytes);
             return false;
         }
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        ID3D11Buffer* upload = nullptr;
-        if (FAILED(dev->CreateBuffer(&bd, nullptr, &upload)) || !upload) {
+        VertexBufferRef upload;
+        if (FAILED(dev->CreateBuffer(&bd, nullptr, upload.GetAddressOf())) || !upload) {
             SKSE::log::error("'{}' of {}: could not create an upload buffer ({} bytes)", a_s.name, a_s.who, bytes);
-            mine->Release();
             return false;
         }
 
@@ -1528,11 +1566,23 @@ namespace BR
         // after the frame's render, on the main thread). Each block holds its own reference, as the game's own blocks
         // do: a block the engine destroys or rebuilds releases its reference, never the others'. Ours (for Draw) is the
         // one CreateBuffer gave.
+        a_s.blocks.reserve(tris.size());
         for (auto* t : tris) {
-            t->vertexBuffer = AsRE(mine);
+            auto& block = a_s.blocks.emplace_back(SwappedBlock{ t, t->rawVertexData, {} });
+            block.original.Attach(AsD3D(t->vertexBuffer));   // transfer the slot's reference to the restoration record
             mine->AddRef();
+            t->vertexBuffer = AsRE(mine.Get());
             if (layered) SetDescBits(t->vertexDesc, L.desc);
         }
+        a_s.orig = origVB;
+        a_s.mine = std::move(mine);
+        a_s.upload = std::move(upload);
+        a_s.layered = layered;
+        a_s.curRaw = a_s.raw;
+        a_s.curStride = a_s.stride;
+        a_s.curCOff = layered ? static_cast<int>(L.colourOffset) : a_s.cOff;
+        a_s.curBytes = bytes;
+        a_s.swapped = true;
         // LAST: the shader reads vertex colours only once every block holds them (its passes are rebuilt with them by
         // the next render, SetVertexColours)
         if (layered || a_s.colour == Colour::kFlag) {
@@ -1543,34 +1593,18 @@ namespace BR
                 WatchPasses(a_s, sp);
             }
         }
-        a_s.tris = std::move(tris);
-        a_s.orig = origVB;
-        a_s.mine = mine;
-        a_s.upload = upload;
-        a_s.layered = layered;
-        a_s.curRaw = a_s.raw;
-        a_s.curStride = a_s.stride;
-        a_s.curCOff = layered ? static_cast<int>(L.colourOffset) : a_s.cOff;
-        a_s.curBytes = bytes;
-        a_s.swapped = true;
         if (layered && layerLogged.insert(std::format("{:08X}/{}", a_s.owner, a_s.name)).second)
             SKSE::log::info("'{}' of {}: colour layer added for the ripple (in the copy the game draws, layout size unchanged: stride {})", a_s.name, a_s.who,
                 a_s.stride);
         if (cfg.debug)
-            SKSE::log::info("  '{}': rippling - vertex buffer swapped on {} data block(s){}", a_s.name, a_s.tris.size(),
+            SKSE::log::info("  '{}': rippling - vertex buffer swapped on {} data block(s){}", a_s.name, a_s.blocks.size(),
                 a_s.flagProp ? ", vertex colour flag set" : "");
         return true;
     }
 
     void FlushGraveyard(bool a_all)
     {
-        std::erase_if(graveyard, [&](auto& g) {
-            if (a_all || frameNo - g.second > 3) {
-                if (g.first) g.first->Release();
-                return true;
-            }
-            return false;
-        });
+        std::erase_if(graveyard, [&](const auto& g) { return a_all || frameNo - g.second > 3; });
     }
 
     // the shape is still the one the game draws, from the same skin partition and data we set up
@@ -1586,7 +1620,7 @@ namespace BR
         // swapped: block 0 still draws our buffer from the data we copy every frame (Draw reads it), in our layout
         const std::uint64_t desc = a_s.layered ? a_s.layout.desc : a_s.desc;
         const auto          ours = [&](const Tri* a_t) {
-            return a_t && AsD3D(a_t->vertexBuffer) == a_s.mine && a_t->rawVertexData == a_s.curRaw && DescBits(a_t->vertexDesc) == desc;
+            return a_t && AsD3D(a_t->vertexBuffer) == a_s.mine.Get() && a_t->rawVertexData == a_s.curRaw && DescBits(a_t->vertexDesc) == desc;
         };
         if (!ours(bd0)) return false;
         // with the colour layer or our vertex colour flag: every partition still draws that mesh (none was rebuilt
@@ -1742,8 +1776,12 @@ namespace BR
         auto desc = bd0->vertexDesc;
         s->desc = DescBits(desc);
         s->stride = StrideOf(s->desc);
-        s->bytes = s->vcount * s->stride;
         if (!desc.HasFlag(RE::BSGraphics::Vertex::VF_VERTEX) || s->stride == 0) return nullptr;
+        D3D11_BUFFER_DESC bufferDesc{};
+        s->vb->GetDesc(&bufferDesc);
+        if (s->vcount > bufferDesc.ByteWidth / s->stride) return nullptr;
+        s->bytes = s->vcount * s->stride;
+        if (!Safe::Readable(s->raw, s->bytes)) return nullptr;
         // Position format from the layout itself: GetSize() counts a 16-byte (full precision) position, so the stride
         // equals it for full precision and is 8 less for half. (Skinned SSE meshes store full precision positions
         // without setting the full-precision flag.)
@@ -1755,6 +1793,7 @@ namespace BR
             SKSE::log::info("  shape '{}': unexpected vertex layout (stride {}, layout size {}) - skipped", s->name, s->stride, desc.GetSize());
             return nullptr;
         }
+        if (s->stride < (s->fullPrec ? 12u : 6u)) return nullptr;
         if (desc.HasFlag(RE::BSGraphics::Vertex::VF_NORMAL)) s->nOff = static_cast<int>(OffsetOf(s->desc, Attribute::kNormal));
         if (desc.HasFlag(RE::BSGraphics::Vertex::VF_COLORS)) s->cOff = static_cast<int>(OffsetOf(s->desc, Attribute::kColour));
         // an attribute that would reach past the vertex: a layout we don't trust, that attribute is left alone
@@ -2173,7 +2212,7 @@ namespace BR
             const Tri* bd = a_part->numPartitions ? a_part->partitions[0].buffData : nullptr;
             if (!bd) return false;
             const auto* vb = AsD3D(bd->vertexBuffer);
-            return (vb && (vb == a_s->vb || (a_s->swapped && vb == a_s->mine))) || bd->rawVertexData == a_s->raw;
+            return (vb && (vb == a_s->vb || (a_s->swapped && vb == a_s->mine.Get()))) || bd->rawVertexData == a_s->raw;
         };
         std::unordered_map<const RE::BSShaderProperty*, int> shaderUse;   // geometries per shader
         // every object of her 3D as it is now, and where each one's world transform is: a mesh's bones are found
@@ -2447,11 +2486,11 @@ namespace BR
             // about an earlier scene on this thread id).
             th.speed = -1;
             th.answered = g_askSerial;
+            th.lastAsk = {};   // coalesce this thread's events before deciding whether it needs a speed query
             std::erase_if(inThread, [&](const auto& p) {
                 return p.second == e.thread && std::find(e.actors.begin(), e.actors.end(), p.first) == e.actors.end();
             });
             for (auto id : e.actors) inThread[id] = e.thread;
-            AskSpeed(e.thread, th, a_now);
             // a speed-based scene is judged (and logged) once its speed is known: its answer rechecks the thread
             if (e.kind == SceneKind::kNode) {
                 const SceneMeta* meta = sceneTable ? sceneTable->Find(th.scene) : nullptr;
@@ -2474,9 +2513,11 @@ namespace BR
                 RecheckThread(a.thread);
             }
         }
-        if (!cfg.enabled) return;
+        if (!cfg.enabled || !cfg.rules.enabled || !sceneTable) return;
         for (auto& [id, th] : threads) {
             if (a_now - th.lastAsk < std::chrono::seconds(1)) continue;
+            const auto* meta = sceneTable->Find(th.scene);
+            if (!meta || !IsMultiSpeed(*meta)) continue;
             const bool holds = std::any_of(tracked.begin(), tracked.end(), [&](auto& t) {
                 auto it = inThread.find(t->id);
                 return !t->shapes.empty() && it != inThread.end() && it->second == id;
@@ -2495,6 +2536,27 @@ namespace BR
 
     // P+'s stage question for one thread (the main thread). The VM copies the argument values while dispatching; the
     // small argument object is not freed afterwards (a few bytes, no assumption about who owns it).
+    bool ResolvePlusTagSupport(RE::BSScript::Internal::VirtualMachine* a_vm)
+    {
+        if (plusTagsSupported.has_value()) return true;
+        static const RE::BSFixedString cls("SexLabRegistry");
+        RE::BSTSmartPointer<RE::BSScript::ObjectTypeInfo> type;
+        if (!a_vm->GetScriptObjectType(cls, type) || !type) return false;   // retry once the type can be resolved
+        for (auto* t = type.get(); t; t = t->GetParent()) {
+            const auto* funcs = t->GetGlobalFuncIter();
+            for (std::uint32_t i = 0; funcs && i < t->GetNumGlobalFuncs(); ++i) {
+                const auto* name = funcs[i].func ? funcs[i].func->GetName().c_str() : nullptr;
+                if (name && detail::SameName(name, "GetStageTags")) {
+                    plusTagsSupported = true;
+                    return true;
+                }
+            }
+        }
+        plusTagsSupported = false;
+        SKSE::log::warn("SexLab P+: its registry has no GetStageTags - stages decide alone");
+        return true;
+    }
+
     bool AskSexLabStage(int a_thread, SexLabThread& a_th, std::uint32_t a_serial)
     {
         auto  obj = ThreadScript(RE::TESForm::LookupByID(a_th.quest));
@@ -2509,30 +2571,70 @@ namespace BR
             if (!a_th.canAskIds)
                 SKSE::log::warn("SexLab P+ thread {}: its script has no GetActiveScene / GetActiveStage - its tags aren't read", a_thread);
         }
-        if (!a_th.canAsk) return false;
-        // its active scene and stage, for the stage's tags (UpdateSexLab asks SexLabRegistry for them)
-        if (a_th.canAskIds && !g_plusTagsOff.load()) {
+        if (!a_th.canAsk || (a_th.canAskIds && !ResolvePlusTagSupport(vm))) return false;
+        a_th.sample = {};
+        a_th.sample.serial = a_serial;
+        a_th.sample.needsTags = a_th.canAskIds && plusTagsSupported.value_or(false);
+        if (a_th.sample.needsTags) {
             static const RE::BSFixedString sceneFn("GetActiveScene"), stageFn("GetActiveStage");
             RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> c1{ new SexLabIdReply(SexLabAsk::kScene, a_thread, a_serial) };
             RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> c2{ new SexLabIdReply(SexLabAsk::kStageId, a_thread, a_serial) };
-            vm->DispatchMethodCall(obj, sceneFn, RE::MakeFunctionArguments(), c1);
-            vm->DispatchMethodCall(obj, stageFn, RE::MakeFunctionArguments(), c2);
+            if (!vm->DispatchMethodCall(obj, sceneFn, RE::MakeFunctionArguments(), c1) ||
+                !vm->DispatchMethodCall(obj, stageFn, RE::MakeFunctionArguments(), c2)) return false;
         }
         RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb{ new SexLabReply(a_thread, a_serial) };
         static const RE::BSFixedString                           fn("GetStageHistoryLength");
         return vm->DispatchMethodCall(obj, fn, RE::MakeFunctionArguments(), cb);
     }
 
-    // P+: the tags of one of its stages, asked of its registry once per stage (the answer: UpdateSexLab)
-    void AskPlusTags(int a_thread, std::uint32_t a_serial, const std::string& a_scene, const std::string& a_stage, const std::string& a_key)
+    bool AskPlusTags(int a_thread, const PlusStageSample& a_sample, const std::string& a_key)
     {
         auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-        if (!vm || g_plusTagsOff.load()) return;
+        if (!vm) return false;
         static const RE::BSFixedString cls("SexLabRegistry"), fn("GetStageTags");
-        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb{ new SexLabIdReply(SexLabAsk::kTags, a_thread, a_serial, a_key) };
-        if (!vm->DispatchStaticCall(cls, fn, RE::MakeFunctionArguments(RE::BSFixedString(a_scene), RE::BSFixedString(a_stage)), cb)) {
-            g_plusTagsOff = true;
-            SKSE::log::warn("SexLab P+: SexLabRegistry.GetStageTags can't be called - scene tags aren't read (stages decide alone)");
+        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb{ new SexLabIdReply(SexLabAsk::kTags, a_thread, a_sample.serial, a_key) };
+        return vm->DispatchStaticCall(cls, fn,
+            RE::MakeFunctionArguments(RE::BSFixedString(a_sample.sceneId), RE::BSFixedString(a_sample.stageId)), cb);
+    }
+
+    void CompletePlusSample(int a_thread, SexLabThread& a_th)
+    {
+        auto& sample = a_th.sample;
+        const bool hasIds = sample.needsTags && !sample.sceneId.empty() && !sample.stageId.empty();
+        const auto key = hasIds ? sample.Key() : std::string{};
+        if (a_th.stage > 0 && ((sample.stage >= 0 && sample.stage != a_th.stage) || (hasIds && key != a_th.publishedKey))) {
+            a_th.stage = 0;
+            a_th.away.clear();
+            a_th.publishedKey.clear();
+            RecheckSexLab(a_thread);
+        }
+        if (!sample.Ready()) return;
+
+        std::string away;
+        if (sample.needsTags) {
+            const auto cached = plusAway.find(key);
+            if (cached == plusAway.end()) {
+                if (!sample.askedTags) {
+                    sample.askedTags = AskPlusTags(a_thread, sample, key);
+                    if (!sample.askedTags) {
+                        sample = {};
+                        a_th.poll.Answered();
+                    }
+                }
+                // A lost tag callback times out with this poll, so the next poll can ask again.
+                return;
+            }
+            away = cached->second;
+        }
+        const bool changed = a_th.stage != sample.stage || a_th.away != away || a_th.publishedKey != key;
+        a_th.stage = sample.stage;
+        a_th.away = std::move(away);
+        a_th.publishedKey = key;
+        sample = {};
+        a_th.poll.Answered();
+        if (changed) {
+            if (cfg.debug) SKSE::log::info("SexLab P+ thread {}: stage {}", a_thread, a_th.stage);
+            RecheckSexLab(a_thread);
         }
     }
 
@@ -2575,7 +2677,6 @@ namespace BR
                 // answers to questions about an earlier scene on this thread don't count; a P+ scene first met on a
                 // later step (ActorChangeEnd re-creating it - P+'s stage history still holds the scene before until the
                 // new one's first stage starts) is asked for only from its next StageStart / AnimationStart on
-                th.stepSerial = g_slSerial;
                 th.poll.askAt = (std::numeric_limits<std::int64_t>::max)();
             }
             th.quest = e.quest;
@@ -2597,70 +2698,55 @@ namespace BR
                 th.stageBefore = e.before;   // (read at the step: an answer taken in since may already name the new one)
                 th.poll.Step(now);
                 th.stage = 0;
-                th.stepSerial = g_slSerial;
+                th.away.clear();
+                th.publishedKey.clear();
+                th.sample = {};
             } else if (e.step == SexLabStep::kStart && th.stage == 0) {
+                th.sample = {};
                 th.poll.Step(now);   // P+'s AnimationStart: its first stage plays (and is set) - asked for
             }
             RecheckSexLab(e.thread);
         }
         for (auto& a : answers) {
-            if (a.kind == SexLabAsk::kTags) {
-                // a stage's tags: for every thread playing that stage now
-                const std::string away = SexLabAwayTag(a.tags);
-                plusAway[a.text] = away;
-                if (cfg.debug) SKSE::log::info("SexLab P+ stage '{}': {} tags{}", a.text, a.tags.size(), away.empty() ? "" : " - " + away);
-                for (auto& [id, th] : slThreads)
-                    if (th.plus && th.tagKey == a.text && th.away != away) {
-                        th.away = away;
-                        RecheckSexLab(id);
-                    }
-                continue;
-            }
             auto it = slThreads.find(a.thread);
-            if (it == slThreads.end() || a.serial <= it->second.stepSerial) continue;
-            if (a.kind == SexLabAsk::kScene || a.kind == SexLabAsk::kStageId) {
-                // its active scene and stage: their tags (asked once per stage) apply once both ids of one question are in;
-                // until then the stage's tags before stay
-                auto& th = it->second;
-                if (a.serial < th.idSerial) continue;
-                if (a.serial > th.idSerial) {
-                    th.idSerial = a.serial;
-                    th.sceneId.clear();
-                    th.stageId.clear();
-                }
-                (a.kind == SexLabAsk::kScene ? th.sceneId : th.stageId) = a.text;
-                if (th.sceneId.empty() || th.stageId.empty()) continue;
-                std::string key = th.sceneId + "|" + th.stageId;
-                if (key == th.tagKey) continue;
-                th.tagKey = key;
-                if (const auto c = plusAway.find(key); c != plusAway.end()) {
-                    if (th.away != c->second) {
-                        th.away = c->second;
-                        RecheckSexLab(a.thread);
-                    }
-                } else if (plusAsked.insert(key).second) {
-                    AskPlusTags(a.thread, a.serial, th.sceneId, th.stageId, key);
-                }
-                continue;
-            }
-            if (a.serial <= it->second.applied) continue;
+            if (it == slThreads.end() || !it->second.plus || !it->second.sample.Matches(a.serial)) continue;
             auto& th = it->second;
-            th.applied = a.serial;
-            th.poll.Answered();
-            // P+ sets a new stage after the hooks of its StageStart have run: an answer naming the stage before, early
-            // after the step, may come from before that (a slow hook) - the next question tells
-            if (th.stageBefore > 0 && a.stage == th.stageBefore && now - th.poll.stepAt < PlusStagePoll::kAfterStep[1]) continue;
-            if (a.stage >= 0 && a.stage != th.stage) {
-                th.stage = a.stage;
-                if (cfg.debug) SKSE::log::info("SexLab P+ thread {}: stage {}", a.thread, a.stage);
-                RecheckSexLab(a.thread);
+            auto& sample = th.sample;
+            sample.changed = true;
+            switch (a.kind) {
+            case SexLabAsk::kTags:
+                if (sample.askedTags && a.validTags && a.text == sample.Key())
+                    plusAway.insert_or_assign(a.text, SexLabAwayTag(a.tags));
+                break;
+            case SexLabAsk::kScene:
+                sample.sceneId = std::move(a.text);
+                break;
+            case SexLabAsk::kStageId:
+                sample.stageId = std::move(a.text);
+                break;
+            case SexLabAsk::kStage:
+                // An early reply can still name the stage played before StageStart.
+                if (th.stageBefore > 0 && a.stage == th.stageBefore && now - th.poll.stepAt < PlusStagePoll::kAfterStep[1]) {
+                    sample = {};
+                    th.poll.Answered();
+                } else {
+                    sample.stage = a.stage;
+                }
+                break;
             }
         }
-        for (auto& [id, th] : slThreads)
-            if (cfg.enabled && th.plus && th.poll.Due(now)) {   // (switched off: no questions; asked at once when on again)
+        for (auto& [id, th] : slThreads) {
+            if (!th.plus) continue;
+            if (std::exchange(th.sample.changed, false)) CompletePlusSample(id, th);
+            if (cfg.enabled && th.poll.Due(now)) {
                 th.poll.Asked(now);
-                if (!AskSexLabStage(id, th, ++g_slSerial)) th.poll.Answered();   // no question went out
+                th.sample = {};
+                if (!AskSexLabStage(id, th, ++g_slSerial)) {
+                    th.sample = {};
+                    th.poll.Answered();
+                }
             }
+        }
         // a missed end: whoever SexLab no longer has in a scene (not checked for 2 s after a step: SexLab marks its actors
         // as it starts them)
         if (a_now - lastSexLabCheck >= std::chrono::seconds(1)) {
@@ -2817,12 +2903,25 @@ namespace BR
     constexpr std::size_t     kMaxClapHandles = 256, kMaxRecentSoundHandles = 1024;
     std::size_t              clapFiles{ 0 };
     bool                     soundHooks{ false };   // both sound hooks are in
-    std::atomic<int>         pendingClaps{ 0 };
+    std::atomic<std::uint64_t> clapCapture{ 0 };   // odd while capturing, advances on capture or file-list changes
+    std::optional<float>    pendingClap;   // newest matching playback time, protected by clapLock
 
     // sound impacts work: Trigger asks for them, the hooks are in and PPA's impact files were found
     bool SoundActive() { return cfg.soundTrigger && soundHooks && clapFiles > 0; }
     // motion detection: asked for, or standing in for sound impacts that don't work
     bool MotionActive() { return cfg.motionTrigger || (cfg.soundTrigger && !SoundActive()); }
+
+    void CaptureClaps(bool a_enabled)
+    {
+        if (static_cast<bool>(clapCapture.load(std::memory_order_relaxed) & 1) == a_enabled) return;
+        {
+            std::scoped_lock l(clapLock);
+            pendingClap.reset();
+            clapCapture.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!a_enabled)
+            for (auto& t : tracked) t->timing = {};
+    }
 
     bool GlobMatch(const std::string& a_name, const std::string& a_pat)
     {
@@ -2857,7 +2956,8 @@ namespace BR
             RememberClapHandle(a_handle);
             return true;
         });
-        pendingClaps = 0;
+        pendingClap.reset();
+        clapCapture.fetch_add(2, std::memory_order_relaxed);
     }
 
     void BuildClapIDs()
@@ -2946,35 +3046,56 @@ namespace BR
     // Detour a function entry: relocate its first whole instructions (only simple ones, see InstrLen) into a stub
     // that jumps back, and put a 5-byte jump to a_thunk in their place. a_setOriginal gets the stub (the original)
     // BEFORE the jump goes in: the thunk may run the moment it is there. False when the entry can't be hooked.
-    bool EntryHook(std::uintptr_t a_addr, std::uintptr_t a_thunk, const char* a_what, void (*a_setOriginal)(std::uintptr_t))
+    struct EntryPatch
     {
-        auto*       p = reinterpret_cast<const std::uint8_t*>(a_addr);
-        std::string bytes;
-        for (int i = 0; i < 16; ++i) bytes += std::format("{:02X} ", p[i]);
+        std::uint8_t* address;
+        std::array<std::uint8_t, 16> original, replacement;
+        std::size_t size;
+        std::uintptr_t trampoline;
+    };
+
+    std::optional<EntryPatch> PrepareEntryPatch(std::uintptr_t a_addr, std::uintptr_t a_thunk, const char* a_what)
+    {
+        auto* p = reinterpret_cast<std::uint8_t*>(a_addr);
+        if (!Safe::Readable(p, 16)) {
+            SKSE::log::warn("impact sounds: no readable address for {}", a_what);
+            return std::nullopt;
+        }
+        EntryPatch patch{ p, {}, {}, 0, 0 };
+        std::memcpy(patch.original.data(), p, patch.original.size());
         int len = 0;
         while (len < 5) {
-            int l = InstrLen(p + len);
-            if (l <= 0) {
-                SKSE::log::warn("impact sounds: could not hook {} (prologue {})", a_what, bytes);
-                return false;
+            const int l = InstrLen(patch.original.data() + len);
+            if (l <= 0 || len + l > 16) {
+                SKSE::log::warn("impact sounds: could not relocate the {} prologue", a_what);
+                return std::nullopt;
             }
             len += l;
         }
-        auto& tr = SKSE::GetTrampoline();
-        auto* stub = static_cast<std::uint8_t*>(tr.allocate(static_cast<std::size_t>(len) + 14));
-        std::memcpy(stub, p, static_cast<std::size_t>(len));
-        std::uint8_t jmp[6]{ 0xFF, 0x25, 0, 0, 0, 0 };   // jmp qword ptr [rip+0] ; <address after the relocated code>
-        std::memcpy(stub + len, jmp, 6);
-        std::uintptr_t back = a_addr + static_cast<std::uintptr_t>(len);
-        std::memcpy(stub + len + 6, &back, 8);
-        a_setOriginal(reinterpret_cast<std::uintptr_t>(stub));
-        tr.write_branch<5>(a_addr, a_thunk);
-        if (len > 5) {
-            std::vector<std::uint8_t> nops(static_cast<std::size_t>(len - 5), 0x90);
-            REL::safe_write(a_addr + 5, nops.data(), nops.size());
+        constexpr std::size_t kJump = 14;
+        auto* stub = static_cast<std::uint8_t*>(SKSE::GetTrampoline().allocate(static_cast<std::size_t>(len) + 2 * kJump));
+        auto* relay = stub + len + kJump;
+        const auto displacement = reinterpret_cast<std::intptr_t>(relay) - static_cast<std::intptr_t>(a_addr + 5);
+        if (displacement < INT32_MIN || displacement > INT32_MAX) {
+            SKSE::log::warn("impact sounds: trampoline for {} is out of range", a_what);
+            return std::nullopt;
         }
-        SKSE::log::info("impact sounds: {} hooked (prologue {}, {} bytes relocated)", a_what, bytes, len);
-        return true;
+        const auto jump = [](std::uint8_t* a_at, std::uintptr_t a_target) {
+            constexpr std::uint8_t op[6]{ 0xFF, 0x25, 0, 0, 0, 0 };
+            std::memcpy(a_at, op, sizeof(op));
+            std::memcpy(a_at + sizeof(op), &a_target, sizeof(a_target));
+        };
+        patch.size = static_cast<std::size_t>(len);
+        patch.trampoline = reinterpret_cast<std::uintptr_t>(stub);
+        std::memcpy(stub, patch.original.data(), patch.size);
+        jump(stub + len, a_addr + patch.size);
+        jump(relay, a_thunk);
+        if (!FlushInstructionCache(GetCurrentProcess(), stub, patch.size + 2 * kJump)) return std::nullopt;
+        patch.replacement.fill(0x90);
+        patch.replacement[0] = 0xE9;
+        const auto rel32 = static_cast<std::int32_t>(displacement);
+        std::memcpy(patch.replacement.data() + 1, &rel32, sizeof(rel32));
+        return patch;
     }
 
     std::atomic<int> statLoads{ 0 }, statClapLoads{ 0 }, statClapPlays{ 0 }, statSoundSkipped{ 0 };
@@ -2994,12 +3115,14 @@ namespace BR
         return false;
     }
 
-    bool QueueClap(std::uint32_t a_id)
+    bool QueueClap(std::uint32_t a_id, std::uint64_t a_capture, float a_playedAt)
     {
+        if ((a_capture & 1) == 0 || clapCapture.load(std::memory_order_relaxed) != a_capture) return false;
         std::scoped_lock l(clapLock);
+        if (clapCapture.load(std::memory_order_relaxed) != a_capture) return false;
         const auto handle = std::find_if(clapHandles.begin(), clapHandles.end(), [a_id](const SoundHandle& a_entry) { return a_entry.id == a_id; });
         if (handle == clapHandles.end() || !std::binary_search(clapIDs.begin(), clapIDs.end(), handle->file)) return false;
-        ++pendingClaps;
+        if (!pendingClap || a_playedAt > *pendingClap) pendingClap = a_playedAt;
         return true;
     }
 
@@ -3023,8 +3146,10 @@ namespace BR
         static inline Fn original{ nullptr };
         static bool      thunk(RE::BSSoundHandle* a_handle)
         {
+            const auto capture = clapCapture.load(std::memory_order_relaxed);
             bool r = original(a_handle);
-            if (r && a_handle && a_handle->soundID != RE::BSSoundHandle::kInvalidID && QueueClap(a_handle->soundID))
+            if (r && (capture & 1) != 0 && a_handle && a_handle->soundID != RE::BSSoundHandle::kInvalidID &&
+                QueueClap(a_handle->soundID, capture, Now()))
                 ++statClapPlays;
             return r;
         }
@@ -3032,10 +3157,49 @@ namespace BR
 
     bool InstallSoundHooks()
     {
-        return EntryHook(REL::RelocationID(66402, 67664).address(), reinterpret_cast<std::uintptr_t>(&SoundLoadHook::thunk), "sound loader",
-                   [](std::uintptr_t a_stub) { SoundLoadHook::original = reinterpret_cast<SoundLoadHook::Fn>(a_stub); }) &&
-               EntryHook(REL::RelocationID(66355, 67616).address(), reinterpret_cast<std::uintptr_t>(&SoundPlayHook::thunk), "sound player",
-                   [](std::uintptr_t a_stub) { SoundPlayHook::original = reinterpret_cast<SoundPlayHook::Fn>(a_stub); });
+        const auto load = PrepareEntryPatch(GameAddress(REL::RelocationID(66402, 67664).id(), REL::Segment::textx, 16),
+            reinterpret_cast<std::uintptr_t>(&SoundLoadHook::thunk), "sound loader");
+        const auto play = PrepareEntryPatch(GameAddress(REL::RelocationID(66355, 67616).id(), REL::Segment::textx, 16),
+            reinterpret_cast<std::uintptr_t>(&SoundPlayHook::thunk), "sound player");
+        if (!load || !play) return false;
+        const auto lp = reinterpret_cast<std::uintptr_t>(load->address), pp = reinterpret_cast<std::uintptr_t>(play->address);
+        if (lp < pp + play->size && pp < lp + load->size) return false;
+
+        // Hold both write permissions before touching either site. Restore the protections in reverse order if a page is shared.
+        struct Writable
+        {
+            const EntryPatch& patch;
+            DWORD previous = 0;
+            bool granted = false;
+            explicit Writable(const EntryPatch& a_patch) : patch(a_patch)
+            {
+                // One original protection value per region is sufficient only when the write stays in that region.
+                if (Safe::ReadableBytes(reinterpret_cast<std::uintptr_t>(patch.address)) >= patch.size)
+                    granted = VirtualProtect(patch.address, patch.size, PAGE_EXECUTE_READWRITE, &previous) != 0;
+            }
+            ~Writable()
+            {
+                DWORD unused;
+                if (granted) VirtualProtect(patch.address, patch.size, previous, &unused);
+            }
+        } loader(*load), player(*play);
+        if (!loader.granted || !player.granted || std::memcmp(load->address, load->original.data(), load->size) != 0 ||
+            std::memcmp(play->address, play->original.data(), play->size) != 0) return false;
+
+        SoundLoadHook::original = reinterpret_cast<SoundLoadHook::Fn>(load->trampoline);
+        SoundPlayHook::original = reinterpret_cast<SoundPlayHook::Fn>(play->trampoline);
+        std::memcpy(load->address, load->replacement.data(), load->size);
+        std::memcpy(play->address, play->replacement.data(), play->size);
+        if (!FlushInstructionCache(GetCurrentProcess(), load->address, load->size) ||
+            !FlushInstructionCache(GetCurrentProcess(), play->address, play->size)) {
+            std::memcpy(load->address, load->original.data(), load->size);
+            std::memcpy(play->address, play->original.data(), play->size);
+            FlushInstructionCache(GetCurrentProcess(), load->address, load->size);
+            FlushInstructionCache(GetCurrentProcess(), play->address, play->size);
+            return false;
+        }
+        SKSE::log::info("impact sounds: loader and player hooked");
+        return true;
     }
 
     void SoundStats()
@@ -3056,17 +3220,22 @@ namespace BR
     // thrust can be seen.
     void ConsumeClaps()
     {
-        int n = pendingClaps.exchange(0);
-        if (n <= 0 || !SoundActive()) return;
+        if (!SoundActive()) return;
+        std::optional<float> playedAt;
+        {
+            std::scoped_lock l(clapLock);
+            playedAt = std::exchange(pendingClap, std::nullopt);
+        }
+        if (!playedAt || Now() - *playedAt > ImpactTiming::kSoundWindow) return;
         Tracked* best = nullptr;
         float    bd = cfg.partnerDistance;
         for (auto& t : tracked)
-            if (t->strokes.Have() && t->partner && !t->shapes.empty() && t->strokes.Distance() < bd) {
+            if (t->strokes.Have() && t->partner && *playedAt >= t->partnerSince && !t->shapes.empty() && t->strokes.Distance() < bd) {
                 bd = t->strokes.Distance();
                 best = t.get();
             }
         if (!best) return;
-        const auto act = best->timing.OnSound(Now(), best->lastImpact);
+        const auto act = best->timing.OnSound(*playedAt, best->lastImpact);
         if (!RuleFor(*best).on) {
             ++statSoundSkipped;
             return;
@@ -3095,39 +3264,51 @@ namespace BR
     // The distance from her nearest partner's genital base to the middle of her buttocks, every frame; a thrust that
     // lands ripples (at Strength) when an impact sound played lately or plays right after it (ConsumeClaps), or, with
     // motion detection, when it is fast enough and lands where they meet (ContactGate).
+    void ResetPartner(Tracked& a_t)
+    {
+        a_t.partner = 0;
+        a_t.strokes.Reset();
+        a_t.landings.Reset();
+        a_t.timing = {};
+        a_t.landContact = {};
+        a_t.landStroke = {};
+    }
+
     void Detect(Tracked& a_t, float a_dt)
     {
         if (!Alive(a_t)) {   // no body to watch now (or her 3D is being replaced): nobody is close to her
-            a_t.strokes.Reset();
-            a_t.partner = 0;
+            if (a_t.partner) ResetPartner(a_t);
             return;
         }
         auto& s0 = *a_t.shapes[0];
         auto* pel = PelvisNode(s0);
-        if (!pel) return;
+        if (!pel) {
+            if (a_t.partner) ResetPartner(a_t);
+            return;
+        }
         V3             buttW = pel->world * (s0.pelvisS2B * s0.mid);   // middle of her buttocks: skin -> pelvis bone -> world
         const Partner* best = nullptr;
-        float          bestD = cfg.partnerDistance;
+        float          bestDistanceSquared = cfg.partnerDistance * cfg.partnerDistance;
         for (auto& p : partners) {
             if (p.id == a_t.id || !p.contact) continue;
-            float d = (p.contact->world.translate - buttW).Length();
-            if (d < bestD) {
-                bestD = d;
+            const V3 delta = p.contact->world.translate - buttW;
+            const float squared = Dot(delta, delta);
+            if (squared < bestDistanceSquared) {
+                bestDistanceSquared = squared;
                 best = &p;
             }
         }
         if (!best) {
-            a_t.strokes.Reset();
-            a_t.partner = 0;
+            if (a_t.partner) ResetPartner(a_t);
             return;
         }
         if (best->id != a_t.partner) {
+            ResetPartner(a_t);
             a_t.partner = best->id;
+            a_t.partnerSince = Now();
             a_t.partnerName = best->name;
-            a_t.strokes.Reset();
-            a_t.landings.Reset();
         }
-        const float D = bestD;
+        const float D = std::sqrt(bestDistanceSquared);
         const auto  thrust = a_t.strokes.Update(D, a_dt, cfg.minApproach);
 
         // calibration statistics while someone is close to her
@@ -3216,21 +3397,22 @@ namespace BR
         // it draws from by then.
         if (a_s.layered) {
             const auto* herNow = PartitionOf(a_s.geom.get());
-            const auto  vc = [](const RE::BSGeometry* g) {
-                auto* sp = g ? ShaderProp(g) : nullptr;
-                return sp && sp->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors);
-            };
-            std::erase_if(a_s.flagged, [&](const auto& g) { return !vc(g.get()); });
-            ForOtherDrawers(a_s.top.get(), a_s.geom.get(), [&](RE::BSGeometry* g, auto* p, const auto&) {
-                if (p && (p == a_s.part.get() || p == herNow) && vc(g) &&
-                    std::none_of(a_s.flagged.begin(), a_s.flagged.end(), [&](const auto& f) { return f.get() == g; }))
-                    a_s.flagged.emplace_back(g);
+            std::erase_if(a_s.flagged, [](const ObservedColour& a_item) {
+                auto* sp = ShaderProp(a_item.geometry.get());
+                return sp != a_item.shader.get() || !sp->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors);
+            });
+            ForOtherDrawers(a_s.top.get(), a_s.geom.get(), false, [&](RE::BSGeometry* g, auto* p, const auto&) {
+                if (!p || (p != a_s.part.get() && p != herNow)) return;
+                auto* sp = ShaderProp(g);
+                if (sp && sp->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kVertexColors) &&
+                    std::none_of(a_s.flagged.begin(), a_s.flagged.end(), [&](const auto& f) { return f.geometry.get() == g; }))
+                    a_s.flagged.push_back({ RE::NiPointer<RE::BSGeometry>(g), RE::NiPointer<RE::BSShaderProperty>(sp) });
             });
         }
         auto* ctx = Context();
         if (!ctx) return;
         D3D11_MAPPED_SUBRESOURCE m{};
-        if (HRESULT hr = ctx->Map(a_s.upload, 0, D3D11_MAP_WRITE_DISCARD, 0, &m); FAILED(hr) || !m.pData) {
+        if (HRESULT hr = ctx->Map(a_s.upload.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m); FAILED(hr) || !m.pData) {
             static bool once = false;
             if (!once) {
                 once = true;
@@ -3243,6 +3425,7 @@ namespace BR
         // the colour layer: white everywhere (her data holds the position's w there), the bands below on top
         if (a_s.layered) PaintWhite(out, a_s.vcount, a_s.curStride, static_cast<std::uint32_t>(a_s.curCOff));
         const bool writeC = a_s.colour != Colour::kNone && a_s.curCOff >= 0;
+        const bool needsGradient = a_s.writeN || writeC;
         // shading light: above and behind her (butt, thighs) - above and in front of her for the belly and breasts. Or (Band
         // light = camera) above the viewer's side of her, as high as the fixed light, for every region: from behind her
         // that is the fixed light itself. (Her skeleton is read only while it is alive; otherwise the fixed light.)
@@ -3285,17 +3468,16 @@ namespace BR
                 const Run&   rn = run[rgn];
                 // one wave centre's share a_k of this vertex's wave. (An optional region - all around, the butt too - skips
                 // where its packet and dent have died out: < 1e-6 of the wave.)
-                const auto add = [&](const V3& a_c, float a_tau, float a_es, float a_k) {
-                    const V3    rel = p - a_c;
-                    const float r = rel.Length();
+                const auto add = [&](const V3& rel, float r, float a_tau, float a_es, float a_k) {
                     if ((rgn != kButt || aa) && std::fabs(r - rn.wave.waveSpeed * a_tau) > 4.0f * rn.wave.packetWidth && r > 4.0f * rn.wave.dentRadius)
                         return;
                     const float f = Field(rn.wave, r, a_tau, a_es);
-                    const float df = (Field(rn.wave, r + 0.05f, a_tau, a_es) - Field(rn.wave, std::max(0.0f, r - 0.05f), a_tau, a_es)) / 0.1f;
                     const float k = wv * a_k;
                     any = true;
                     d += f * k;
-                    if (r > 1e-5f) {
+                    if (needsGradient && r > 1e-5f) {
+                        const float df = (Field(rn.wave, r + 0.05f, a_tau, a_es) -
+                            Field(rn.wave, std::max(0.0f, r - 0.05f), a_tau, a_es)) / 0.1f;
                         V3 u = Mul(rel, 1.0f / r);
                         V3 ut = u - Mul(n, Dot(u, n));
                         grad += Mul(ut, df * k);
@@ -3309,11 +3491,17 @@ namespace BR
                     // all around: the twin centre on her other side blends in across the middle between the two (over two
                     // wavelengths), so both sides' waves are one field - no crease where the nearer centre changes
                     const int tw = aa ? kTwin[lobe] : -1;
-                    float     own = 1.0f;
-                    if (tw >= 0 && (e.lobes & (1u << tw)))
-                        own = Smooth(((p - e.c[tw]).Length() - (p - e.c[lobe]).Length()) / (2.0f * rn.wave.wavelength) + 0.5f);
-                    if (own > 0.0f) add(e.c[lobe], tau, es, own);
-                    if (own < 1.0f) add(e.c[tw], tau, es, 1.0f - own);
+                    const V3 rel = p - e.c[lobe];
+                    const float r = rel.Length();
+                    if (tw >= 0 && (e.lobes & (1u << tw))) {
+                        const V3 twinRel = p - e.c[tw];
+                        const float twinR = twinRel.Length();
+                        const float own = Smooth((twinR - r) / (2.0f * rn.wave.wavelength) + 0.5f);
+                        if (own > 0.0f) add(rel, r, tau, es, own);
+                        if (own < 1.0f) add(twinRel, twinR, tau, es, 1.0f - own);
+                    } else {
+                        add(rel, r, tau, es, 1.0f);
+                    }
                 }
             }
             if (!any) continue;   // at rest: the copied data already holds it
@@ -3331,8 +3519,8 @@ namespace BR
                 for (std::size_t k = 0; k < 3; ++k) c[k] = static_cast<std::uint8_t>(std::lround((a_s.layered ? 255.0f : c0[k]) * shade[k]));
             }
         }
-        ctx->Unmap(a_s.upload, 0);
-        ctx->CopyResource(a_s.mine, a_s.upload);   // into the buffer that is drawn, on the GPU
+        ctx->Unmap(a_s.upload.Get(), 0);
+        ctx->CopyResource(a_s.mine.Get(), a_s.upload.Get());   // into the buffer that is drawn, on the GPU
     }
 
     // ------------------------------------------------------------------------------------------------ per frame (main thread)
@@ -3342,6 +3530,7 @@ namespace BR
 
     void ResetAll()
     {
+        CaptureClaps(false);
         for (auto& t : tracked)
             for (auto& s : t->shapes) Restore(*s);
         tracked.clear();
@@ -3354,6 +3543,13 @@ namespace BR
         const bool globs = a_c.clapGlobs != cfg.clapGlobs;
         const bool trigger = a_c.soundTrigger != cfg.soundTrigger || a_c.motionTrigger != cfg.motionTrigger;
         const bool soundEnabled = a_c.soundTrigger && !cfg.soundTrigger;
+        if (a_c.maxEvents < cfg.maxEvents) {
+            const auto limit = static_cast<std::size_t>(a_c.maxEvents);
+            for (auto& t : tracked)
+                for (auto& s : t->shapes)
+                    if (s->events.size() > limit)
+                        s->events.erase(s->events.begin(), s->events.end() - static_cast<std::ptrdiff_t>(limit));
+        }
         cfg = std::move(a_c);
         g_testKey = cfg.testKey;
         g_logSteps = cfg.debug;
@@ -3365,14 +3561,17 @@ namespace BR
             SKSE::log::warn("impact sounds: the sound hooks are installed only at game start (Trigger = sound / both then) - motion detection until a restart");
     }
 
+    bool NeedsRescan(const Config& a_old, const Config& a_new);
+
     void ApplyConfig(Config a_c)
     {
+        const bool rescan = NeedsRescan(cfg, a_c);
         UpdateConfig(std::move(a_c));
         ++g_cfgGen;
         LogConfig(cfg);
         if (sceneTable) LogSceneCounts(*sceneTable, cfg.rules);
         for (auto& t : tracked) {
-            t->rescan = true;   // the meshes are set up again with the new settings
+            if (rescan) t->rescan = true;
             t->ruleLine.clear();
         }
     }
@@ -3385,9 +3584,11 @@ namespace BR
         std::error_code ec;
         const auto      t = std::filesystem::last_write_time(kIni, ec);
         if (ec || t == g_iniTime) return;
+        auto config = ReadConfig();
+        if (!config) return;   // a temporarily locked INI must not replace the running settings or be marked read
         g_iniTime = t;
         SKSE::log::info("ini changed - reloading");
-        ApplyConfig(ReadConfig());
+        ApplyConfig(std::move(*config));
     }
 
     // ------------------------------------------------------------------------------------------------ the F11 settings tab
@@ -3882,6 +4083,7 @@ namespace BR
         UpdateScenes(now);
         UpdateSexLab(now);
         if (!cfg.enabled) {
+            CaptureClaps(false);
             if (!tracked.empty()) {
                 ResetAll();
                 SKSE::log::info("Enabled = 0 - every mesh is back as the game set it up");
@@ -3892,10 +4094,12 @@ namespace BR
         }
         static const RE::BSFixedString loading(RE::LoadingMenu::MENU_NAME);
         if (auto* ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(loading)) {
+            CaptureClaps(false);
             lastFrame = {};
             testRequested = false;
             return;
         }
+        CaptureClaps(SoundActive());
         // a frame longer than this (a hitch, a menu that paused the game) measures no speed: the motion detection starts
         // its distance anew, and no step is taken as longer than this
         constexpr float kHitch = 0.1f;
@@ -3966,7 +4170,7 @@ namespace BR
                 for (auto& s : tr->shapes) {
                     if (!s->swapped) continue;
                     auto* herNow = PartitionOf(s->geom.get());
-                    if (!HasColours(herNow)) {
+                    if ((s->layered || s->flagProp) && !HasColours(herNow)) {
                         if (s->flagProp) {
                             SetVertexColours(s->flagProp.get(), false);
                             WatchPasses(*s, s->flagProp.get());
@@ -3978,12 +4182,15 @@ namespace BR
                                     s->name, s->who);
                             }
                         }
-                        DropCopiedFlag(s->geom.get(), herNow, nullptr, false);   // a shader of hers we did not flag
+                        DropCopiedFlag(s->geom.get(), herNow);   // a shader of hers we did not flag
                     }
-                    for (auto& g : s->flagged) DropCopiedFlag(g.get(), PartitionOf(g.get()), nullptr, false);
+                    for (auto& observed : s->flagged) {
+                        auto* g = observed.geometry.get();
+                        if (ShaderProp(g) == observed.shader.get()) DropCopiedFlag(g, PartitionOf(g));
+                    }
                     if (walk && s->layered)
-                        ForOtherDrawers(s->top.get(), s->geom.get(), [&](RE::BSGeometry* g, auto* p, const auto&) {
-                            if (p && (p == s->part.get() || p == herNow)) DropCopiedFlag(g, p, nullptr, false);
+                        ForOtherDrawers(s->top.get(), s->geom.get(), false, [&](RE::BSGeometry* g, auto* p, const auto&) {
+                            if (p && (p == s->part.get() || p == herNow)) DropCopiedFlag(g, p);
                         });
                 }
         } catch (...) {
@@ -4021,7 +4228,8 @@ namespace BR
     std::string ModuleAt(std::uintptr_t a_addr)
     {
         auto* p = reinterpret_cast<const std::uint8_t*>(a_addr);
-        if (p && p[0] == 0xFF && p[1] == 0x25 && *reinterpret_cast<const std::int32_t*>(p + 2) == 0) a_addr = *reinterpret_cast<const std::uintptr_t*>(p + 6);
+        if (Safe::Readable(p, 14) && p[0] == 0xFF && p[1] == 0x25 && *reinterpret_cast<const std::int32_t*>(p + 2) == 0)
+            a_addr = *reinterpret_cast<const std::uintptr_t*>(p + 6);
         HMODULE mod = nullptr;
         if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(a_addr), &mod) ||
             !mod)
@@ -4045,30 +4253,46 @@ namespace BR
     };
 
     // The game build the plugin runs on (set in SKSEPluginLoad, after the version gate) - where its two Main::Update calls
-    // sit (Gate::SitesFor). On an untested build (GOG) each is looked for in Main::Update's first kScan bytes by what it
+    // sit (Gate::SitesFor). On an untested build (GOG) each is looked for inside Main::Update's unwind bounds by what it
     // calls (an Address Library id); either way it must have the shape it has on the tested builds before anything is
     // written.
     Gate::Ver             g_build{};
-    constexpr std::size_t kScan = 0x1400;   // (Main::Update is 0xC60 - 0xC80 bytes on the AE builds, 0x7A0 on SE)
+    std::size_t GameFunctionBytes(std::uintptr_t a_fn)
+    {
+        if (!a_fn) return 0;
+        DWORD64 imageBase = 0;
+        const auto* entry = RtlLookupFunctionEntry(a_fn, &imageBase, nullptr);
+        const auto& module = REL::Module::get();
+        if (!entry || imageBase != module.base() || a_fn - imageBase != entry->BeginAddress || entry->EndAddress <= entry->BeginAddress) return 0;
+        const auto bytes = entry->EndAddress - entry->BeginAddress;
+        return bytes <= ExecutableBytes(a_fn, imageBase) ? bytes : 0;
+    }
 
-    std::vector<std::uintptr_t> CallsTo(std::uintptr_t a_fn, std::uintptr_t a_target)
+    std::vector<std::uintptr_t> CallsTo(std::uintptr_t a_fn, std::size_t a_bytes, std::uintptr_t a_target)
     {
         std::vector<std::uintptr_t> out;
-        for (std::size_t i = 0; i + 5 <= kScan; ++i) {
+        for (std::size_t i = 0; i + 5 <= a_bytes; ++i) {
             const auto* p = reinterpret_cast<const std::uint8_t*>(a_fn + i);
-            if (p[0] == 0xE8 && a_fn + i + 5 + *reinterpret_cast<const std::int32_t*>(p + 1) == a_target) out.push_back(a_fn + i);
+            if (p[0] != 0xE8) continue;
+            std::int32_t displacement;
+            std::memcpy(&displacement, p + 1, sizeof(displacement));
+            if (a_fn + i + 5 + displacement == a_target) out.push_back(a_fn + i);
         }
         return out;
     }
 
     void InstallRenderHook()
     {
-        REL::Relocation<std::uintptr_t> fn{ REL::RelocationID(35565, 36564) };
         const bool                      ae = REL::Module::IsAE();
         const auto                      known = Gate::SitesFor(g_build);
-        std::uintptr_t                  site = fn.address() + known.render;
+        const auto                      fn = GameAddress(REL::RelocationID(35565, 36564).id(), REL::Segment::textx, known.known ? known.render + 9 : 1);
+        if (!fn) return;
+        std::uintptr_t site = fn + known.render;
+        const auto scanBytes = known.known ? 0 : GameFunctionBytes(fn);
         if (!known.known) {   // an untested build: the one call in Main::Update to the frame's render function
-            const auto calls = CallsTo(fn.address(), REL::RelocationID(35556, 36555).address());
+            const auto target = GameAddress(REL::RelocationID(35556, 36555).id(), REL::Segment::textx, 1);
+            if (!target || !scanBytes) return;
+            const auto calls = CallsTo(fn, scanBytes, target);
             if (calls.size() != 1) {
                 SKSE::log::error("render hook: {} calls to the render function in Main::Update on this untested game version - not hooked: no shading "
                                  "bands on meshes without vertex colours, the ripple itself is unaffected",
@@ -4076,9 +4300,10 @@ namespace BR
                 return;
             }
             site = calls[0];
-            SKSE::log::info("render hook: the render call found at Main::Update+{:X} (untested game version)", site - fn.address());
+            SKSE::log::info("render hook: the render call found at Main::Update+{:X} (untested game version)", site - fn);
         }
-        const std::uintptr_t off = site - fn.address();
+        const std::uintptr_t off = site - fn;
+        if (off < 3 || (!known.known && off + 9 > scanBytes)) return;
         const auto*          p = reinterpret_cast<const std::uint8_t*>(site);
         // the call's neighbourhood as it is on every tested build: SE "mov rcx, rbx; call; test dil, dil; je", AE
         // "mov rcx, r12; call; test r15b, r15b; je". Anything else: nothing is touched.
@@ -4091,6 +4316,7 @@ namespace BR
             return;
         }
         const std::uintptr_t before = site + 5 + *reinterpret_cast<const std::int32_t*>(p + 1);
+        if (!ExecutableBytes(before)) return;
         RenderHook::func = SKSE::GetTrampoline().write_call<5>(site, RenderHook::thunk);
         g_renderHooked = true;
         SKSE::log::info("render hook: Main::Update+{:X} chained; the call went to {} before", off, ModuleAt(before));
@@ -4114,7 +4340,6 @@ namespace BR
         static bool done = false;
         if (done) return;
         done = true;
-        REL::Relocation<std::uintptr_t> fn{ REL::RelocationID(35565, 36564) };
         // The call's neighbourhood as it is on every tested build: SE 1.5.97 = the empty per-frame call, a call before
         // it, "mov rcx, [rip+x]" after it; AE = the call right before AE's empty one (the same moment in the frame), then
         // that call, then the same "mov rcx, [rip+x]". Anything else: nothing is touched.
@@ -4122,31 +4347,27 @@ namespace BR
             return REL::Module::IsAE() ? q[-5] == 0xE8 && q[0] == 0xE8 && q[5] == 0xE8 && q[10] == 0x48 && q[11] == 0x8B && q[12] == 0x0D :
                                          q[-5] == 0xE8 && q[0] == 0xE8 && q[5] == 0x48 && q[6] == 0x8B && q[7] == 0x0D;
         };
-        const auto     known = Gate::SitesFor(g_build);
-        std::uintptr_t site = fn.address() + known.frame;
+        const auto known = Gate::SitesFor(g_build);
+        const auto fn = GameAddress(REL::RelocationID(35565, 36564).id(), REL::Segment::textx, known.known ? known.frame + 13 : 1);
+        if (!fn) {
+            SKSE::log::error("frame hook: Main::Update is outside the expected game code - ripples off");
+            return;
+        }
+        std::uintptr_t site = fn + known.frame;
+        const auto scanBytes = known.known ? 0 : GameFunctionBytes(fn);
         if (!known.known) {
-            // an untested build: the one call to the function the tested builds call there - or, should another plugin's
-            // hook sit on it, the first call of that shape after the frame jobs are joined (the call to the job join), so
-            // that our frame still runs with no frame job beside it
-            const char* how = nullptr;
-            if (const auto calls = CallsTo(fn.address(), REL::RelocationID(76765, 21873).address()); calls.size() == 1) {
-                site = calls[0];
-                how = "by the function it calls";
-            } else if (const auto joins = CallsTo(fn.address(), REL::RelocationID(34554, 35409).address()); joins.size() == 1) {
-                for (std::size_t i = joins[0] - fn.address() + 5 + 5; i + 13 <= kScan; ++i)
-                    if (shapeAt(reinterpret_cast<const std::uint8_t*>(fn.address() + i))) {
-                        site = fn.address() + i;
-                        how = "by its shape, after the frame jobs' join";
-                        break;
-                    }
-            }
-            if (!how) {
-                SKSE::log::error("frame hook: the per-frame call isn't in Main::Update on this untested game version - ripples off, nothing touched");
+            // An untested executable must reach the exact target once within Main::Update's unwind bounds.
+            const auto target = GameAddress(REL::RelocationID(76765, 21873).id(), REL::Segment::textx, 1);
+            const auto calls = target && scanBytes ? CallsTo(fn, scanBytes, target) : std::vector<std::uintptr_t>{};
+            if (calls.size() != 1) {
+                SKSE::log::error("frame hook: could not identify one call to the exact target in Main::Update on this untested game version - ripples off");
                 return;
             }
-            SKSE::log::info("frame hook: the per-frame call found at Main::Update+{:X} {} (untested game version)", site - fn.address(), how);
+            site = calls[0];
+            SKSE::log::info("frame hook: the per-frame call found at Main::Update+{:X} (untested game version)", site - fn);
         }
-        const std::uintptr_t off = site - fn.address();
+        const std::uintptr_t off = site - fn;
+        if (off < 5 || (!known.known && off + 13 > scanBytes)) return;
         const auto*          p = reinterpret_cast<const std::uint8_t*>(site);
         if (!shapeAt(p)) {
             SKSE::log::error("frame hook: Main::Update+{:X} isn't the call it is on the tested game builds (bytes {:02X} {:02X} {:02X}) - "
@@ -4155,8 +4376,9 @@ namespace BR
             return;
         }
         // the render call first: without its check (BeforeRender) the colour layer never goes in
-        InstallRenderHook();
         const std::uintptr_t before = site + 5 + *reinterpret_cast<const std::int32_t*>(p + 1);
+        if (!ExecutableBytes(before)) return;
+        InstallRenderHook();
         FrameHook::func = SKSE::GetTrampoline().write_call<5>(site, FrameHook::thunk);
         SKSE::log::info("frame hook: Main::Update+{:X} chained; the call went to {} before (thread {}, plugins loaded on {})", off, ModuleAt(before),
             GetCurrentThreadId(), g_mainThread);
@@ -4167,16 +4389,17 @@ namespace BR
     std::atomic<bool> frameHookWanted{ false };
     struct PlayerUpdateHook
     {
+        static constexpr std::size_t kSlot = 0xAD;   // all versions accepted by VersionGate are non-VR
         static void thunk(RE::PlayerCharacter* a_this, float a_delta)
         {
             if (frameHookWanted.load() && frameHookWanted.exchange(false)) InstallFrameHook();
             func(a_this, a_delta);
         }
         static inline REL::Relocation<decltype(thunk)> func;
-        static void                                    Install()
+        static void                                    Install(std::uintptr_t a_table)
         {
-            REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_PlayerCharacter[0] };
-            func = vtbl.write_vfunc(REL::Module::IsVR() ? 0xAF : 0xAD, thunk);
+            REL::Relocation<std::uintptr_t> vtbl{ a_table };
+            func = vtbl.write_vfunc(kSlot, thunk);
         }
     };
 
@@ -4269,19 +4492,6 @@ SKSEPluginInfo(
 
 namespace
 {
-    // the Address Library file CommonLib's Init will open, checked first: missing / unreadable = the mod stays off
-    BR::Gate::Lib CheckLibraryFile(const std::string& a_name, BR::Gate::Ver a_v, BR::Gate::Family a_f)
-    {
-        std::ifstream in("Data/SKSE/Plugins/" + a_name, std::ios::binary | std::ios::ate);
-        if (!in) return BR::Gate::Lib::kMissing;
-        const auto size = static_cast<std::uint64_t>(in.tellg());
-        in.seekg(0);
-        std::uint8_t head[BR::Gate::kLibHead]{};
-        const auto   n = static_cast<std::size_t>(std::min<std::uint64_t>(size, sizeof(head)));
-        if (!in.read(reinterpret_cast<char*>(head), static_cast<std::streamsize>(n))) return BR::Gate::Lib::kShort;
-        return BR::Gate::CheckLibrary(head, n, size, a_v, a_f);
-    }
-
     // SKSE hands over the Papyrus VM here: the library reads it from this on every build (1.7.x moved it in the game)
     bool OnVM(RE::BSScript::IVirtualMachine* a_vm)
     {
@@ -4299,8 +4509,16 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     const BR::Gate::Ver    gv{ ver[0], ver[1], ver[2], ver[3] };
     const BR::Gate::Family family = BR::Gate::FamilyOf(gv);
     const std::string      libName = family == BR::Gate::Family::kNone ? std::string() : BR::Gate::LibraryName(gv, family);
-    const BR::Gate::Lib    lib = family == BR::Gate::Family::kNone ? BR::Gate::Lib::kOk : CheckLibraryFile(libName, gv, family);
-    const bool             ours = family != BR::Gate::Family::kNone && lib == BR::Gate::Lib::kOk;
+    std::string            libraryError;
+    const auto             libPath = std::filesystem::path("Data/SKSE/Plugins/" + libName).wstring();
+    bool                   ours = family != BR::Gate::Family::kNone &&
+                                 REL::IDDatabase::try_load(libPath.c_str(), ver, family == BR::Gate::Family::kSE ? 1 : 2, libraryError);
+    if (ours) {
+        MODULEINFO image{};
+        ours = K32GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(nullptr), &image, sizeof(image)) &&
+               REL::IDDatabase::get().offsets_within(image.SizeOfImage);
+        if (!ours) libraryError = "address library contains offsets outside the running game image or the image size could not be verified";
+    }
     if (ours) SKSE::Init(a_skse);
     BR::g_mainThread = GetCurrentThreadId();   // plugins load on the game's main thread
     BR::InitLog();                             // after Init: NG's SKSE::Init installs its own logger
@@ -4313,23 +4531,32 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     }
     if (!ours) {
         SKSE::log::error("the Address Library file for Skyrim {} (Data/SKSE/Plugins/{}): {} - " BR_TITLE " stays off", ver.string("."), libName,
-            BR::Gate::LibText(lib));
+            libraryError);
         return true;
     }
     if (!BR::Gate::Tested(gv)) SKSE::log::warn("Skyrim {} isn't one of the builds " BR_TITLE " was tested on - each hook is checked before it goes in", ver.string("."));
     BR::g_build = gv;
+    const auto playerVtable = BR::GameAddress(RE::VTABLE_PlayerCharacter[0].id(), REL::Segment::rdata,
+        (BR::PlayerUpdateHook::kSlot + 1) * sizeof(std::uintptr_t));
+    const auto mainUpdate = BR::GameAddress(REL::RelocationID(35565, 36564).id(), REL::Segment::textx, 1);
+    const auto* slot = playerVtable ? reinterpret_cast<const std::uintptr_t*>(playerVtable) + BR::PlayerUpdateHook::kSlot : nullptr;
+    if (!mainUpdate || !BR::Safe::Readable(slot, sizeof(std::uintptr_t)) || !BR::ExecutableBytes(*slot)) {
+        SKSE::log::error("required Address Library entries for PlayerCharacter or Main::Update are absent or outside the expected game sections - " BR_TITLE " stays off");
+        return true;
+    }
     SKSE::AllocTrampoline(256);   // the frame and render calls (14 bytes each), the two sound entry hooks (14 bytes + a stub each)
     BR::EnsureIni();
     {
         std::error_code ec;
         BR::g_iniTime = std::filesystem::last_write_time(BR::kIni, ec);
     }
-    BR::cfg = BR::ReadConfig();
+    if (auto config = BR::ReadConfig()) BR::cfg = std::move(*config);
+    else SKSE::log::warn("{} could not be read - the defaults are used", BR::kIni);
     BR::g_testKey = BR::cfg.testKey;
     BR::g_logSteps = BR::cfg.debug;
     BR::g_slFollow = BR::cfg.sexLab;
     BR::LogConfig(BR::cfg);
-    BR::PlayerUpdateHook::Install();
+    BR::PlayerUpdateHook::Install(playerVtable);
     if (BR::cfg.soundTrigger) {
         BR::soundHooks = BR::InstallSoundHooks();
         if (!BR::soundHooks) SKSE::log::warn("impact sounds unavailable - motion detection is used instead");
