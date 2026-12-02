@@ -1718,7 +1718,13 @@ namespace BR
         // breast bone the body has)
         static constexpr std::array<const char*, 5> brL{ "L Breast03", "L Breast02", "L Breast01", "NPC L Breast01", "NPC L Breast" },
             brR{ "R Breast03", "R Breast02", "R Breast01", "NPC R Breast01", "NPC R Breast" };
-        int             iThL = -1, iThR = -1, iBelly = -1, iBrL = -1, iBrR = -1, rankL = 99, rankR = 99;
+        struct BreastBones
+        {
+            int tip = -1, root = -1;
+            int tipRank = 99, rootRank = -1;
+        };
+        std::array<BreastBones, 2> breastBones;
+        int             iThL = -1, iThR = -1, iBelly = -1;
         int             viaRender = 0, viaNamed = 0;   // bones found other than through the bone list (ResolveBone)
         RE::NiAVObject* pelvisNode = nullptr;
         char            buf[64];
@@ -1742,17 +1748,22 @@ namespace BR
             } else if (is("NPC L RearThigh")) set(iThL);
             else if (is("NPC R RearThigh")) set(iThR);
             else if (is("NPC Belly")) set(iBelly);
-            else
+            else {
+                const auto breast = [&](BreastBones& a_bones, int a_rank) {
+                    if (a_rank < a_bones.tipRank) {
+                        set(a_bones.tip);
+                        a_bones.tipRank = a_rank;
+                    }
+                    if (a_rank > a_bones.rootRank) {
+                        set(a_bones.root);
+                        a_bones.rootRank = a_rank;
+                    }
+                };
                 for (int k = 0; k < static_cast<int>(brL.size()); ++k) {
-                    if (is(brL[k]) && k < rankL) {
-                        set(iBrL);
-                        rankL = k;
-                    }
-                    if (is(brR[k]) && k < rankR) {
-                        set(iBrR);
-                        rankR = k;
-                    }
+                    if (is(brL[k])) breast(breastBones[0], k);
+                    if (is(brR[k])) breast(breastBones[1], k);
                 }
+            }
             if (used && b.via == BoneVia::kRender) ++viaRender;
             if (used && b.via == BoneVia::kNamed) ++viaNamed;
         }
@@ -1945,7 +1956,7 @@ namespace BR
         const float u = s->sep / 8.0f;
         const bool  thighs = rg[kThighs].enabled && iThL >= 0 && iThR >= 0;
         const bool  bellyOn = rg[kBelly].enabled && iBelly >= 0;
-        const bool  breasts = rg[kBreasts].enabled && iBrL >= 0 && iBrR >= 0;
+        const bool  breasts = rg[kBreasts].enabled && breastBones[0].tip >= 0 && breastBones[1].tip >= 0;
         std::array<V3, kLobes> centre{};
         float                  deepTh = 0.0f;   // as deep for the thighs: their skin behind the bones beyond 3BA's (0.15 bone distances)
         if (thighs) {
@@ -1961,11 +1972,27 @@ namespace BR
             deepTh = std::clamp(0.5f * (thighBehind(origin(iThL)) + thighBehind(origin(iThR))) - 0.16f * s->sep, 0.0f, 2.0f * s->sep);
         }
         if (bellyOn) centre[4] = origin(iBelly) + V3(0.0f, 4.0f * u, -3.0f * u);   // the lower belly, in front of the bone
-        if (breasts) {
-            centre[5] = origin(iBrL) + V3(0.0f, -2.0f * u, -1.0f * u);   // inside each breast, under its tip
-            centre[6] = origin(iBrR) + V3(0.0f, -2.0f * u, -1.0f * u);
-        }
         const float rTh = rg[kThighs].size * s->sep, rBe = rg[kBelly].size * s->sep, rBr = rg[kBreasts].size * s->sep;
+        std::array<std::optional<V3>, 2> breastTips;
+        if (breasts) {
+            const std::array<V3, 2> guides{ origin(breastBones[0].tip), origin(breastBones[1].tip) };
+            std::array<V3, 2> axes;
+            for (std::size_t side = 0; side < breastBones.size(); ++side) {
+                const V3 axis = Normalized(guides[side] - origin(breastBones[side].root));
+                axes[side] = axis.y > 0.25f ? axis : V3{ 0.0f, 1.0f, 0.0f };
+            }
+            breastTips = BreastTips<V3>(pos, guides, axes, s->mid.x, 0.65f * s->sep);
+            for (std::size_t side = 0; side < breastTips.size(); ++side) {
+                auto& c = centre[5 + side];
+                c = guides[side] + V3(0.0f, -2.0f * u, -1.0f * u);   // the region's volume centre
+                if (breastTips[side]) {
+                    const V3 toTip = *breastTips[side] - c;
+                    const float depth = toTip.Length();
+                    // On a protruding morph, move the existing region just far enough to give the tip full weight.
+                    if (depth > 0.6f * rBr) c += Mul(toTip, 1.0f - 0.6f * rBr / depth);
+                }
+            }
+        }
         const auto  sphere = [](float a_d, float a_r) { return 1.0f - Smooth((a_d - 0.6f * a_r) / (0.4f * a_r)); };
         // All around, on skin: the wave fades out towards the mesh's open edges, where meshes of their own that never ripple
         // join it - over 1.5 butt-bone distances at her neck, wrists and ankles (her head, hands, feet), over half of one
@@ -2056,7 +2083,7 @@ namespace BR
             if (breasts) {
                 const std::uint8_t k = p.x < s->mid.x ? 5 : 6;
                 const float        wb = sphere((p - centre[k]).Length(), rBr) * (aa ? 1.0f : Smooth((n.y + 0.3f) / 0.3f));
-                take(k, wb, false);   // a breast's wave always starts inside it, under the tip
+                take(k, wb, false);   // impacts use the computed surface origin for this lobe
             }
             if (l1 == kNoLobe) continue;
             s->idx.push_back(v);
@@ -2088,8 +2115,7 @@ namespace BR
         }
         s->lobes = 0b11;
         s->lobeR[0] = s->lobeR[1] = s->R * s->scale + deep;
-        // each optional lobe: its fallback wave centre is its vertex nearest its centre (on her surface, wherever her
-        // body morphs put it); a region with too few vertices on this mesh stays off on it
+        // Use the closest participating vertex to the lobe's origin. For breasts, this is the surface tip.
         std::string extra = (deep > 0.05f ? std::format(" + {:.1f} for a deep butt", deep) : std::string()) +
                             (s->scale > 1.02f ? std::format(", size x{:.2f}", s->scale) : std::string());
         const std::array<bool, kRegionCount> on{ true, thighs, bellyOn, breasts };
@@ -2102,10 +2128,11 @@ namespace BR
             }
             for (std::uint8_t l = 2; l < kLobes; ++l) {
                 if (kRegionOf[l] != r) continue;
+                const auto target = r == kBreasts ? breastTips[l - 5].value_or(centre[l]) : centre[l];
                 float bd = 1e9f;
                 for (std::size_t i = 0; i < s->idx.size(); ++i) {
                     if (s->cheek[i] != l && s->lobe2[i] != l) continue;
-                    const float d = (s->P[i] - centre[l]).Length();
+                    const float d = (s->P[i] - target).Length();
                     if (d < bd) {
                         bd = d;
                         s->fallback[l] = s->P[i];
@@ -2246,6 +2273,9 @@ namespace BR
                 const auto w = std::find_if(waves.begin(), waves.end(), [&](auto& e) { return e.first.first == s->name && e.first.second == s->vcount; });
                 if (w != waves.end()) {
                     s->events = std::move(w->second);
+                    for (auto& event : s->events)
+                        for (int l = 5; l < kLobes; ++l)
+                            if (s->lobes & (1u << l)) event.c[l] = s->fallback[l];
                     waves.erase(w);
                 }
                 a_t.shapes.push_back(std::move(s));
@@ -2834,10 +2864,16 @@ namespace BR
         // across the seams between her body's pieces (and her clothes) as one
         std::optional<std::array<V3, kLobes>> sharedW;
         std::uint8_t                          sharedLobes = 0;
+        RShape*                              breastSkin = nullptr;
         if (cfg.allAround) {
             RShape* big = nullptr;
-            for (auto& sp : a_t.shapes)
-                if (!sp->shared && (!big || sp->idx.size() > big->idx.size())) big = sp.get();
+            constexpr unsigned breastLobes = (1u << 5) | (1u << 6);
+            for (auto& sp : a_t.shapes) {
+                if (sp->shared) continue;
+                if (!big || sp->idx.size() > big->idx.size()) big = sp.get();
+                if (sp->skin && (sp->lobes & breastLobes) && (!breastSkin || sp->idx.size() > breastSkin->idx.size()))
+                    breastSkin = sp.get();
+            }
             if (big)
                 if (auto inv = WorldToSkin(*big)) {
                     std::optional<V3> pc;
@@ -2848,6 +2884,15 @@ namespace BR
                     for (int l = 0; l < kLobes; ++l) w[l] = toWorld * c[l];
                     sharedW = w;
                     sharedLobes = big->lobes;
+                }
+            // The body's surface tips define the breast waves on clothes even when an outfit has more vertices.
+            if (breastSkin && breastSkin != big)
+                if (const auto inv = WorldToSkin(*breastSkin)) {
+                    if (!sharedW) sharedW.emplace();
+                    const auto toWorld = inv->Invert();
+                    for (int l = 5; l < kLobes; ++l)
+                        if (breastSkin->lobes & (1u << l)) (*sharedW)[l] = toWorld * breastSkin->fallback[l];
+                    sharedLobes |= static_cast<std::uint8_t>(breastSkin->lobes & breastLobes);
                 }
         }
         for (auto& sp : a_t.shapes) {
@@ -2867,7 +2912,8 @@ namespace BR
             e.c = centres(s, pc ? &*pc : nullptr);
             if (sharedW && inv)
                 for (int l = 0; l < kLobes; ++l)
-                    if (sharedLobes & s.lobes & (1u << l)) e.c[l] = *inv * (*sharedW)[l];
+                    if ((sharedLobes & s.lobes & (1u << l)) && (&s != breastSkin || kRegionOf[l] != kBreasts))
+                        e.c[l] = *inv * (*sharedW)[l];
             s.events.push_back(e);
             if (static_cast<int>(s.events.size()) > cfg.maxEvents) s.events.erase(s.events.begin());
             ++fired;
@@ -3476,7 +3522,7 @@ namespace BR
                 entry.active |= 1u << r;
                 const auto& w = rn.wave;
                 const float strength = event.s * rn.strength;
-                const auto prepared = PrepareWave(w, tau, strength);
+                const auto prepared = PrepareWave(w, tau, strength, r == kBreasts);
                 entry.sample[r] = prepared;
                 if (!CanSampleWave(w, strength, cfg.motionScale, writeC ? cfg.shade.gain : 0.0f)) continue;
                 const auto maxRadius = std::max(prepared.travel + 4.0f * w.packetWidth, 4.0f * w.dentRadius);
@@ -3507,6 +3553,7 @@ namespace BR
                 // one wave centre's share a_k of this vertex's wave. (An optional region - all around, the butt too - skips
                 // where its packet and dent have died out: < 1e-6 of the wave.)
                 const auto add = [&](const V3& rel, float r, const PreparedWave& a_sample, std::span<const float> a_profile, float a_k) {
+                    if (a_sample.frontWidth > 0.0f && a_sample.dent == 0.0f && r - 0.05f >= a_sample.travel) return;
                     if ((rgn != kButt || aa) && std::fabs(r - a_sample.travel) > 4.0f * rn.wave.packetWidth && r > 4.0f * rn.wave.dentRadius)
                         return;
                     const float f = SampleField(rn.wave, r, a_sample, a_profile);

@@ -34,12 +34,13 @@ namespace BR
     struct PreparedWave
     {
         float travel, amplitude, dent, dentDecay;
+        float frontWidth = 0.0f;
     };
 
-    inline PreparedWave PrepareWave(const WaveConfig& a_c, float a_tau, float a_s)
+    inline PreparedWave PrepareWave(const WaveConfig& a_c, float a_tau, float a_s, bool a_surfaceOrigin = false)
     {
         return { a_c.waveSpeed * a_tau, a_c.amplitude * a_s * std::exp(-a_tau / a_c.decay), -a_c.dentDepth * a_s,
-            std::exp(-a_tau / (std::max)(0.005f, a_c.dentTime)) };
+            std::exp(-a_tau / (std::max)(0.005f, a_c.dentTime)), a_surfaceOrigin ? std::clamp(a_c.wavelength * 0.15f, 0.25f, 1.0f) : 0.0f };
     }
 
     // Keep the float operations within each term in the same order as the original surface formula.
@@ -47,7 +48,15 @@ namespace BR
     {
         constexpr float twoPi = 6.2831853f;
         float sft = a_r - a_sample.travel;
+        if (a_sample.frontWidth > 0.0f && sft >= 0.0f) {
+            if (a_sample.dent == 0.0f) return a_sample.dent;
+            return a_sample.dent * std::exp(-(a_r / a_c.dentRadius) * (a_r / a_c.dentRadius)) * a_sample.dentDecay;
+        }
         float packet = -std::sin(twoPi * sft / a_c.wavelength) * std::exp(-(sft / a_c.packetWidth) * (sft / a_c.packetWidth));
+        if (a_sample.frontWidth > 0.0f) {
+            const float arrival = (std::min)(1.0f, -sft / a_sample.frontWidth);
+            packet *= arrival * arrival * (3.0f - 2.0f * arrival);
+        }
         float amp = a_sample.amplitude / std::sqrt(1.0f + a_r / (std::max)(0.1f, a_c.spread));
         float dent = a_sample.dent * std::exp(-(a_r / a_c.dentRadius) * (a_r / a_c.dentRadius)) * a_sample.dentDecay;
         return amp * packet + dent;
@@ -74,6 +83,9 @@ namespace BR
     inline float SampleField(const WaveConfig& a_c, float a_r, const PreparedWave& a_wave, std::span<const float> a_profile)
     {
         const float at = a_r * kRadialSamplesPerUnit;
+        // An interpolation stencil crossing the moving front must not put any wave ahead of it.
+        if (a_wave.frontWidth > 0.0f && a_r >= a_wave.travel - 2.0f / kRadialSamplesPerUnit)
+            return Field(a_c, a_r, a_wave);
         if (a_profile.size() < 4 || !(at >= 1.0f && at < static_cast<float>(a_profile.size() - 2)))
             return Field(a_c, a_r, a_wave);
         const auto i = static_cast<std::size_t>(at);

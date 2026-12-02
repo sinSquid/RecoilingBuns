@@ -10,6 +10,9 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
 #include <string_view>
 
 namespace BR
@@ -27,10 +30,37 @@ namespace BR
     inline constexpr int                          kLobes = 7;
     inline constexpr std::array<Region, kLobes>    kRegionOf{ kButt, kButt, kThighs, kThighs, kBelly, kBreasts, kBreasts };
     inline constexpr std::uint8_t                  kNoLobe = 0xFF;
-    // each lobe's twin on the other side (-1: none) - all around, a vertex takes the nearer of the two waves' centres, so
-    // the two run into each other without a seam down her middle
-    inline constexpr std::array<int, kLobes> kTwin{ 1, 0, 3, 2, -1, 6, 5 };
+    // All-around blends paired regions across the middle. Each breast radiates independently from its own tip.
+    inline constexpr std::array<int, kLobes> kTwin{ 1, 0, 3, 2, -1, -1, -1 };
     inline constexpr std::array<std::string_view, kRegionCount> kRegionNames{ "Butt", "Thighs", "Belly", "Breasts" };
+
+    // Pick a surface vertex near each breast bone axis. The axial peak is favored over a shoulder or
+    // cleavage vertex, even when the breast projects outward as well as forward.
+    template <class Point>
+    std::array<std::optional<Point>, 2> BreastTips(std::span<const Point> a_vertices, const std::array<Point, 2>& a_guides,
+        const std::array<Point, 2>& a_axes, float a_midX, float a_radius)
+    {
+        std::array<std::optional<Point>, 2> result;
+        const auto lowest = std::numeric_limits<float>::lowest();
+        std::array<float, 2> best{ lowest, lowest };
+        const float radiusSquared = a_radius * a_radius;
+        for (const auto& p : a_vertices) {
+            const std::size_t side = p.x < a_midX ? 0 : 1;
+            const auto& guide = a_guides[side];
+            const auto& axis = a_axes[side];
+            const float x = p.x - guide.x, y = p.y - guide.y, z = p.z - guide.z;
+            const float along = x * axis.x + y * axis.y + z * axis.z;
+            if (along < -a_radius) continue;
+            const float across = std::max(0.0f, x * x + y * y + z * z - along * along);
+            if (across > radiusSquared) continue;
+            const float score = along - across / a_radius;
+            if (score > best[side]) {
+                best[side] = score;
+                result[side] = p;
+            }
+        }
+        return result;
+    }
 
     struct RegionConfig
     {
