@@ -32,6 +32,7 @@
 #include "DefaultIni.h"
 #include "Impacts.h"
 #include "Layout.h"
+#include "MeshTopology.h"
 #include "Regions.h"
 #include "Ripple.h"
 #include "Rules.h"
@@ -1169,6 +1170,7 @@ namespace BR
         RE::NiTransform            pelvisS2B;
         std::vector<Event>         events;
         std::vector<float>         radialSamples;
+        std::shared_ptr<const MeshTopology> topology;
     };
 
     // the skin partitions of her skinned geometries and the vertex buffers they draw from (sorted, distinct)
@@ -1690,7 +1692,8 @@ namespace BR
 
     // a_her: her 3D as it is now (ScanShapes) - every bone is found through ResolveBone; the pelvis (read every frame)
     // must be a node of her 3D
-    std::unique_ptr<RShape> BuildShape(RE::BSGeometry* a_geom, const Tracked& a_t, const Her3D& a_her)
+    std::unique_ptr<RShape> BuildShape(RE::BSGeometry* a_geom, const Tracked& a_t, const Her3D& a_her,
+        std::span<const std::shared_ptr<const MeshTopology>> a_previousTopologies)
     {
         if (a_geom->GetFlags().any(RE::NiAVObject::Flag::kHidden)) return nullptr;   // SMP collision helpers etc.
         if (IsDecal(a_geom)) return nullptr;   // a blood splatter on her body: never a mesh to ripple (its bones can't be read)
@@ -1873,6 +1876,7 @@ namespace BR
             return nullptr;
         }
         std::unordered_map<std::uint64_t, std::uint32_t> weld;
+        weld.reserve(s->vcount);
         std::vector<std::uint32_t>                       wid(s->vcount);
         for (std::uint32_t v = 0; v < s->vcount; ++v) {
             auto          q = [](float x) { return static_cast<std::uint64_t>(std::llround(x * 1000.0) + (1LL << 20)) & 0x1FFFFF; };
@@ -1881,17 +1885,16 @@ namespace BR
         }
         std::vector<V3> acc(weld.size(), V3{ 0, 0, 0 });
         std::size_t     tris = 0;
-        // all around, on skin: the welded edges (each once per triangle), to find the mesh's open edges
-        const bool                 fadeEdges = cfg.allAround && skinTint;
-        std::vector<std::uint64_t> edges;
-        const auto                 addEdge = [&](std::uint32_t a_x, std::uint32_t a_y) {
-            if (a_x != a_y) edges.push_back(a_x < a_y ? (std::uint64_t{ a_x } << 32) | a_y : (std::uint64_t{ a_y } << 32) | a_x);
-        };
+        // Keep temporary views of the index buffers only while setting up this shape.
+        const bool fadeEdges = cfg.allAround && skinTint;
+        std::vector<MeshTopology::IndexBuffer> indices;
+        if (fadeEdges) indices.reserve(part->numPartitions);
         for (std::uint32_t i = 0; i < part->numPartitions; ++i) {
             const auto& pt = part->partitions[i];
             // the index data the game draws with (global indices into the shared vertex buffer)
             const std::uint16_t* tl = pt.buffData && pt.buffData->rawIndexData ? pt.buffData->rawIndexData : pt.triList;
             if (!tl) continue;
+            if (fadeEdges && pt.triangles) indices.emplace_back(tl, static_cast<std::size_t>(pt.triangles) * 3);
             for (std::uint32_t t = 0; t < pt.triangles; ++t) {
                 std::uint32_t a = tl[3 * t], b = tl[3 * t + 1], c = tl[3 * t + 2];
                 if (a >= s->vcount || b >= s->vcount || c >= s->vcount) return nullptr;   // not global indices: unsupported
@@ -1900,11 +1903,6 @@ namespace BR
                 acc[wid[b]] += fn;
                 acc[wid[c]] += fn;
                 ++tris;
-                if (fadeEdges) {
-                    addEdge(wid[a], wid[b]);
-                    addEdge(wid[b], wid[c]);
-                    addEdge(wid[c], wid[a]);
-                }
             }
         }
         if (tris == 0) return nullptr;
@@ -1976,27 +1974,21 @@ namespace BR
         // openings 1.1 and 1.7.)
         std::vector<float> edgeFade;
         if (fadeEdges) {
+            // Morphs can replace buffers without changing connectivity. Check the exact indices and weld IDs;
+            // the distances, normals and region weights still use the current positions.
+            const auto cached = std::find_if(a_previousTopologies.begin(), a_previousTopologies.end(), [&](const auto& previous) {
+                return previous->Matches(wid, indices);
+            });
+            s->topology = cached != a_previousTopologies.end() ? *cached : std::make_shared<MeshTopology>(weld.size(), wid, indices);
             std::vector<V3> wpos(weld.size());
             for (std::uint32_t v = 0; v < s->vcount; ++v) wpos[wid[v]] = pos[v];
-            std::sort(edges.begin(), edges.end());
-            std::vector<std::vector<std::uint32_t>> adj(weld.size());
-            std::vector<std::uint8_t>               open(weld.size(), 0);
-            for (std::size_t i = 0; i < edges.size();) {
-                std::size_t j = i;
-                while (j < edges.size() && edges[j] == edges[i]) ++j;
-                const auto x = static_cast<std::uint32_t>(edges[i] >> 32), y = static_cast<std::uint32_t>(edges[i] & 0xFFFFFFFFu);
-                adj[x].push_back(y);
-                adj[y].push_back(x);
-                if (j - i == 1) open[x] = open[y] = 1;   // one triangle only: an open edge
-                i = j;
-            }
             // distance along the mesh (up to a_len) from the open points far from her butt (a_far) or close to it
             const auto from = [&](bool a_far, float a_len, std::size_t& a_seeds) {
                 std::vector<float> dist(weld.size(), a_len);
                 using Item = std::pair<float, std::uint32_t>;
                 std::priority_queue<Item, std::vector<Item>, std::greater<Item>> q;
                 for (std::uint32_t z = 0; z < static_cast<std::uint32_t>(weld.size()); ++z)
-                    if (open[z] && ((wpos[z] - s->mid).Length() > 2.5f * s->sep) == a_far) {
+                    if (s->topology->IsOpen(z) && ((wpos[z] - s->mid).Length() > 2.5f * s->sep) == a_far) {
                         dist[z] = 0.0f;
                         q.emplace(0.0f, z);
                         ++a_seeds;
@@ -2005,7 +1997,7 @@ namespace BR
                     const auto [dz, z] = q.top();
                     q.pop();
                     if (dz > dist[z]) continue;
-                    for (const auto y : adj[z])
+                    for (const auto y : s->topology->Neighbors(z))
                         if (const float dy = dz + (wpos[y] - wpos[z]).Length(); dy < dist[y]) {
                             dist[y] = dy;
                             q.emplace(dy, y);
@@ -2168,6 +2160,9 @@ namespace BR
     // (the same mesh, rebuilt) takes over its waves.
     void ScanShapes(Tracked& a_t, RE::NiAVObject* a_root, std::vector<const void*> a_skinned, std::string_view a_why)
     {
+        std::vector<std::shared_ptr<const MeshTopology>> previousTopologies;
+        for (const auto& s : a_t.shapes)
+            if (s->topology) previousTopologies.push_back(s->topology);
         std::vector<std::unique_ptr<RShape>> keep;
         if (a_root && a_root == a_t.root && !a_t.rescan) {
             std::vector<const RE::BSGeometry*> present;
@@ -2247,7 +2242,7 @@ namespace BR
             const auto dup = [&](const std::unique_ptr<RShape>& s) { return drawsFrom(part, s); };
             if (part && (std::any_of(a_t.shapes.begin(), a_t.shapes.end(), dup) || std::any_of(keep.begin(), keep.end(), dup)))
                 return RE::BSVisit::BSVisitControl::kContinue;
-            if (auto s = BuildShape(g, a_t, her)) {
+            if (auto s = BuildShape(g, a_t, her, previousTopologies)) {
                 const auto w = std::find_if(waves.begin(), waves.end(), [&](auto& e) { return e.first.first == s->name && e.first.second == s->vcount; });
                 if (w != waves.end()) {
                     s->events = std::move(w->second);
@@ -3480,9 +3475,10 @@ namespace BR
                 if (tau < 0.0f || tau > cfg.maxAge) continue;
                 entry.active |= 1u << r;
                 const auto& w = rn.wave;
-                const auto prepared = PrepareWave(w, tau, event.s * rn.strength);
+                const float strength = event.s * rn.strength;
+                const auto prepared = PrepareWave(w, tau, strength);
                 entry.sample[r] = prepared;
-                if (w.wavelength < 2.0f || w.packetWidth < 0.75f || (prepared.dent != 0.0f && w.dentRadius < 0.75f)) continue;
+                if (!CanSampleWave(w, strength, cfg.motionScale, writeC ? cfg.shade.gain : 0.0f)) continue;
                 const auto maxRadius = std::max(prepared.travel + 4.0f * w.packetWidth, 4.0f * w.dentRadius);
                 const float required = std::ceil((maxRadius + 0.05f) * kRadialSamplesPerUnit) + 3.0f;
                 const auto available = std::min(kProfileBudget - radial.size(), a_s.idx.size() / 4);

@@ -58,7 +58,16 @@ namespace BR
         return Field(a_c, a_r, PrepareWave(a_c, a_tau, a_s));
     }
 
-    inline constexpr float kRadialSamplesPerUnit = 32.0f;
+    inline constexpr float kRadialSamplesPerUnit = 16.0f;
+
+    inline bool CanSampleWave(const WaveConfig& a_c, float a_strength, float a_motionScale, float a_shadeGain)
+    {
+        const float displacement = std::max(std::abs(a_c.amplitude * a_strength), std::abs(a_c.dentDepth * a_strength));
+        // Sharp profiles and extreme gains can magnify interpolation errors in displacement and lighting.
+        return a_c.wavelength >= 3.0f && a_c.packetWidth >= 1.25f &&
+               (a_c.dentDepth == 0.0f || a_c.dentRadius >= 1.25f) &&
+               displacement <= 2.0f && a_motionScale <= 3.0f && a_shadeGain <= 3.0f;
+    }
 
     // Interpolate the smooth radial field from four neighboring samples. The first cell and points beyond the
     // sampled range use the exact formula, including the one-sided gradient sample near the centre.
