@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <span>
 
 namespace BR
 {
@@ -29,17 +30,48 @@ namespace BR
         float dentTime = 0.06f;     // seconds for the dent to fall to 1/e
     };
 
-    // Surface offset of one impact. Keep the operations, their order and their float types as they are: the look of
-    // the ripple was tuned on exactly this formula.
-    inline float Field(const WaveConfig& a_c, float a_r, float a_tau, float a_s)
+    // These terms are shared by all vertices sampled from the same region and impact this frame.
+    struct PreparedWave
+    {
+        float travel, amplitude, dent, dentDecay;
+    };
+
+    inline PreparedWave PrepareWave(const WaveConfig& a_c, float a_tau, float a_s)
+    {
+        return { a_c.waveSpeed * a_tau, a_c.amplitude * a_s * std::exp(-a_tau / a_c.decay), -a_c.dentDepth * a_s,
+            std::exp(-a_tau / (std::max)(0.005f, a_c.dentTime)) };
+    }
+
+    // Keep the float operations within each term in the same order as the original surface formula.
+    inline float Field(const WaveConfig& a_c, float a_r, const PreparedWave& a_sample)
     {
         constexpr float twoPi = 6.2831853f;
-        float sft = a_r - a_c.waveSpeed * a_tau;
+        float sft = a_r - a_sample.travel;
         float packet = -std::sin(twoPi * sft / a_c.wavelength) * std::exp(-(sft / a_c.packetWidth) * (sft / a_c.packetWidth));
-        float amp = a_c.amplitude * a_s * std::exp(-a_tau / a_c.decay) / std::sqrt(1.0f + a_r / (std::max)(0.1f, a_c.spread));
-        float dent = -a_c.dentDepth * a_s * std::exp(-(a_r / a_c.dentRadius) * (a_r / a_c.dentRadius)) *
-                     std::exp(-a_tau / (std::max)(0.005f, a_c.dentTime));
+        float amp = a_sample.amplitude / std::sqrt(1.0f + a_r / (std::max)(0.1f, a_c.spread));
+        float dent = a_sample.dent * std::exp(-(a_r / a_c.dentRadius) * (a_r / a_c.dentRadius)) * a_sample.dentDecay;
         return amp * packet + dent;
+    }
+
+    inline float Field(const WaveConfig& a_c, float a_r, float a_tau, float a_s)
+    {
+        return Field(a_c, a_r, PrepareWave(a_c, a_tau, a_s));
+    }
+
+    inline constexpr float kRadialSamplesPerUnit = 32.0f;
+
+    // Interpolate the smooth radial field from four neighboring samples. The first cell and points beyond the
+    // sampled range use the exact formula, including the one-sided gradient sample near the centre.
+    inline float SampleField(const WaveConfig& a_c, float a_r, const PreparedWave& a_wave, std::span<const float> a_profile)
+    {
+        const float at = a_r * kRadialSamplesPerUnit;
+        if (a_profile.size() < 4 || !(at >= 1.0f && at < static_cast<float>(a_profile.size() - 2)))
+            return Field(a_c, a_r, a_wave);
+        const auto i = static_cast<std::size_t>(at);
+        const float t = at - static_cast<float>(i);
+        const float a = a_profile[i - 1], b = a_profile[i], c = a_profile[i + 1], d = a_profile[i + 2];
+        return b + 0.5f * t * (c - a + t * (2.0f * a - 5.0f * b + 4.0f * c - d +
+            t * (3.0f * (b - c) + d - a)));
     }
 
     // A body bigger than the one the wave was tuned on (3BA): the same wave a_k times its size - it crosses her in the

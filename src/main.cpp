@@ -1168,6 +1168,7 @@ namespace BR
         RE::NiPointer<RE::NiAVObject> pelvis;   // her skeleton's pelvis node this shape is drawn with (ResolveBone)
         RE::NiTransform            pelvisS2B;
         std::vector<Event>         events;
+        std::vector<float>         radialSamples;
     };
 
     // the skin partitions of her skinned geometries and the vertex buffers they draw from (sorted, distinct)
@@ -3454,6 +3455,47 @@ namespace BR
             run[r] = { WaveFor(cfg.wave, cfg.regions[r]), cfg.regions[r].strength, cfg.regions[r].delay };
             if (r == kButt || r == kThighs) run[r].wave = Scaled(run[r].wave, a_s.waveScale);   // (her body's size: BuildShape)
         }
+        struct FrameEvent
+        {
+            const Event* event;
+            std::array<PreparedWave, kRegionCount> sample{};
+            std::array<std::span<const float>, kRegionCount> profile{};
+            unsigned active = 0;
+        };
+        // Bound the work and keep exact sampling for small meshes or waves with very sharp features.
+        constexpr std::size_t kProfileBudget = 8192;
+        auto& radial = a_s.radialSamples;
+        radial.clear();
+        std::vector<FrameEvent> frame;
+        frame.reserve(a_s.events.size());
+        for (const auto& event : a_s.events) {
+            FrameEvent entry{ &event };
+            unsigned regions = 0;
+            for (int l = 0; l < kLobes; ++l)
+                if (event.lobes & (1u << l)) regions |= 1u << kRegionOf[l];
+            for (int r = 0; r < kRegionCount; ++r) {
+                if (!(regions & (1u << r))) continue;
+                const auto& rn = run[r];
+                const float tau = a_now - event.t0 - rn.delay;
+                if (tau < 0.0f || tau > cfg.maxAge) continue;
+                entry.active |= 1u << r;
+                const auto& w = rn.wave;
+                const auto prepared = PrepareWave(w, tau, event.s * rn.strength);
+                entry.sample[r] = prepared;
+                if (w.wavelength < 2.0f || w.packetWidth < 0.75f || (prepared.dent != 0.0f && w.dentRadius < 0.75f)) continue;
+                const auto maxRadius = std::max(prepared.travel + 4.0f * w.packetWidth, 4.0f * w.dentRadius);
+                const float required = std::ceil((maxRadius + 0.05f) * kRadialSamplesPerUnit) + 3.0f;
+                const auto available = std::min(kProfileBudget - radial.size(), a_s.idx.size() / 4);
+                if (!(required >= 4.0f && required <= static_cast<float>(available))) continue;
+                const auto count = static_cast<std::size_t>(required);
+                const auto first = radial.size();
+                if (radial.capacity() < kProfileBudget) radial.reserve(kProfileBudget);
+                for (std::size_t i = 0; i < count; ++i)
+                    radial.push_back(Field(w, static_cast<float>(i) / kRadialSamplesPerUnit, prepared));
+                entry.profile[r] = { radial.data() + first, count };
+            }
+            if (entry.active) frame.push_back(entry);
+        }
         for (std::size_t i = 0; i < a_s.idx.size(); ++i) {
             const V3& p = a_s.P[i];
             const V3& n = a_s.N[i];
@@ -3468,26 +3510,26 @@ namespace BR
                 const Run&   rn = run[rgn];
                 // one wave centre's share a_k of this vertex's wave. (An optional region - all around, the butt too - skips
                 // where its packet and dent have died out: < 1e-6 of the wave.)
-                const auto add = [&](const V3& rel, float r, float a_tau, float a_es, float a_k) {
-                    if ((rgn != kButt || aa) && std::fabs(r - rn.wave.waveSpeed * a_tau) > 4.0f * rn.wave.packetWidth && r > 4.0f * rn.wave.dentRadius)
+                const auto add = [&](const V3& rel, float r, const PreparedWave& a_sample, std::span<const float> a_profile, float a_k) {
+                    if ((rgn != kButt || aa) && std::fabs(r - a_sample.travel) > 4.0f * rn.wave.packetWidth && r > 4.0f * rn.wave.dentRadius)
                         return;
-                    const float f = Field(rn.wave, r, a_tau, a_es);
+                    const float f = SampleField(rn.wave, r, a_sample, a_profile);
                     const float k = wv * a_k;
                     any = true;
                     d += f * k;
                     if (needsGradient && r > 1e-5f) {
-                        const float df = (Field(rn.wave, r + 0.05f, a_tau, a_es) -
-                            Field(rn.wave, std::max(0.0f, r - 0.05f), a_tau, a_es)) / 0.1f;
+                        const float df = (SampleField(rn.wave, r + 0.05f, a_sample, a_profile) -
+                            SampleField(rn.wave, std::max(0.0f, r - 0.05f), a_sample, a_profile)) / 0.1f;
                         V3 u = Mul(rel, 1.0f / r);
                         V3 ut = u - Mul(n, Dot(u, n));
                         grad += Mul(ut, df * k);
                     }
                 };
-                for (auto& e : a_s.events) {
-                    if (!(e.lobes & (1u << lobe))) continue;
-                    const float tau = a_now - e.t0 - rn.delay;
-                    if (tau < 0.0f || tau > cfg.maxAge) continue;
-                    const float es = e.s * rn.strength;
+                for (const auto& entry : frame) {
+                    const auto& e = *entry.event;
+                    if (!(entry.active & (1u << rgn)) || !(e.lobes & (1u << lobe))) continue;
+                    const auto& sample = entry.sample[rgn];
+                    const auto profile = entry.profile[rgn];
                     // all around: the twin centre on her other side blends in across the middle between the two (over two
                     // wavelengths), so both sides' waves are one field - no crease where the nearer centre changes
                     const int tw = aa ? kTwin[lobe] : -1;
@@ -3497,10 +3539,10 @@ namespace BR
                         const V3 twinRel = p - e.c[tw];
                         const float twinR = twinRel.Length();
                         const float own = Smooth((twinR - r) / (2.0f * rn.wave.wavelength) + 0.5f);
-                        if (own > 0.0f) add(rel, r, tau, es, own);
-                        if (own < 1.0f) add(twinRel, twinR, tau, es, 1.0f - own);
+                        if (own > 0.0f) add(rel, r, sample, profile, own);
+                        if (own < 1.0f) add(twinRel, twinR, sample, profile, 1.0f - own);
                     } else {
-                        add(rel, r, tau, es, 1.0f);
+                        add(rel, r, sample, profile, 1.0f);
                     }
                 }
             }
